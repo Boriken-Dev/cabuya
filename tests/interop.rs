@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use coqui_transport::frame::LengthPrefix;
 use coqui_transport::{Channel, Failure, StreamChannel, StreamChannelBuilder, memory};
+use coqui_transport_previous as previous;
 
 const WAIT: Option<Duration> = Some(Duration::from_secs(20));
 
@@ -37,14 +38,65 @@ struct Controls {
     revoke_grant: Sender<()>,
 }
 
+/// The channel as agentic-peer's copy of the transport crate sees it: the same calls, with its own `Failure`.
+struct Previous<'a>(&'a StreamChannel);
+
+/// The channel as this crate sees it, by the same shape as [`Previous`], so one macro runs both stacks.
+struct Current<'a>(&'a StreamChannel);
+
+fn older(failure: Failure) -> previous::Failure {
+    match failure {
+        Failure::Unsupported => previous::Failure::Unsupported,
+        Failure::Timeout => previous::Failure::Timeout,
+        Failure::PathLost => previous::Failure::PathLost,
+        Failure::NoProgress => previous::Failure::NoProgress,
+        Failure::Protocol => previous::Failure::Protocol,
+        Failure::Permission => previous::Failure::Permission,
+        _ => previous::Failure::Cancelled,
+    }
+}
+
+impl previous::Channel for Previous<'_> {
+    fn send(&self, message: &[u8]) -> Result<(), previous::Failure> {
+        self.0.send(message).map_err(older)
+    }
+
+    fn receive(&self, timeout: Option<Duration>) -> Result<Option<Vec<u8>>, previous::Failure> {
+        self.0.receive(timeout).map_err(older)
+    }
+
+    fn close(&self) {
+        self.0.close();
+    }
+}
+
+impl Channel for Current<'_> {
+    fn send(&self, message: &[u8]) -> Result<(), Failure> {
+        self.0.send(message)
+    }
+
+    fn receive(&self, timeout: Option<Duration>) -> Result<Option<Vec<u8>>, Failure> {
+        self.0.receive(timeout)
+    }
+
+    fn close(&self) {
+        self.0.close();
+    }
+
+    fn wake(&self) {
+        self.0.wake();
+    }
+}
+
 macro_rules! stack {
-    ($name:ident, $krate:ident) => {
+    ($name:ident, $krate:ident, $wrap:ident, $transport:ident) => {
         mod $name {
             use super::*;
             use $krate::auth::{Identity, Method, Proof, Sealed, Trust, prove, prove_out};
             use $krate::link::{Host, Options, Services, serve_with};
             use $krate::mux::{Limits, Mux, Side, StreamEnd};
             use $krate::peers::{MemoryPeers, NoEvents, PeerRecord, PeerStore};
+            use $transport::{Channel, Failure};
 
             pub struct Party {
                 identity: Identity,
@@ -72,6 +124,8 @@ macro_rules! stack {
                 server: String,
                 controls: &Controls,
             ) {
+                let wrapped = $wrap(channel);
+                let channel = &wrapped;
                 let proof = Proof::builder(party.identity.clone())
                     .responders(Trust::pinned([server.parse().unwrap()]))
                     .build()
@@ -128,6 +182,8 @@ macro_rules! stack {
                 revoke_grant: Receiver<()>,
                 report: Report,
             ) {
+                let wrapped = $wrap(channel);
+                let channel = &wrapped;
                 let proof = Proof::builder(party.identity.clone())
                     .initiators(Trust::pinned([client.parse().unwrap()]))
                     .build()
@@ -208,8 +264,8 @@ macro_rules! stack {
     };
 }
 
-stack!(link_side, cabuya);
-stack!(peer_side, agentic_peer);
+stack!(link_side, cabuya, Current, coqui_transport);
+stack!(peer_side, agentic_peer, Previous, previous);
 
 /// One run of a link: `dial` and `answer` are each a different library's side.
 fn run(
@@ -317,7 +373,8 @@ fn endpoints_of_different_methods_do_not_prove_in_either_direction() {
         let (near, far) = channels();
         thread::scope(|scope| {
             let answered = scope.spawn(|| {
-                let outcome = theirs::prove(&answering, &far, Duration::from_secs(5), 1 << 16);
+                let outcome =
+                    theirs::prove(&answering, &Previous(&far), Duration::from_secs(5), 1 << 16);
                 far.close();
                 outcome.is_err()
             });
