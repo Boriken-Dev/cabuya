@@ -23,7 +23,8 @@ const MORE: u8 = 6;
 const FINISH: u8 = 7;
 /// A kind, then a stream id.
 const HEADER: usize = 5;
-/// How often the reader looks up to see whether the mux has ended.
+/// How often the reader looks up to see whether the mux has ended. A channel's `receive` cannot be woken from outside, and the
+/// mux does not close the channel, so a close waits for the reader up to this long.
 const POLL: Duration = Duration::from_millis(100);
 /// How long a frame the mux itself owes the peer may wait on a full link. Credit that is never delivered would stall a stream
 /// for good, so past this the link is treated as gone.
@@ -673,7 +674,10 @@ struct StopOnDrop<'a>(&'a Shared);
 
 impl Drop for StopOnDrop<'_> {
     fn drop(&mut self) {
+        // Under the lock, so a waiter that has just read `stop` as false is already waiting when this notifies.
+        let state = self.0.lock();
         self.0.stop.store(true, Ordering::SeqCst);
+        drop(state);
         self.0.changed.notify_all();
     }
 }
@@ -721,11 +725,25 @@ fn beat<C: Channel>(channel: &C, shared: &Shared, heartbeat: Heartbeat) {
         return;
     }
     let mut next = Instant::now() + heartbeat.interval;
-    while !shared.stop.load(Ordering::SeqCst) {
-        thread::sleep(POLL.min(heartbeat.interval));
-        if Instant::now() < next {
+    loop {
+        // Waits on the condvar `StopOnDrop` notifies, so a close does not wait out the interval.
+        let state = shared.lock();
+        if shared.stop.load(Ordering::SeqCst) {
+            return;
+        }
+        if let Some(left) = next
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+        {
+            drop(
+                shared
+                    .changed
+                    .wait_timeout(state, left)
+                    .unwrap_or_else(PoisonError::into_inner),
+            );
             continue;
         }
+        drop(state);
         next = Instant::now() + heartbeat.interval;
         let (heard, down) = {
             let state = shared.lock();
@@ -2426,6 +2444,43 @@ mod tests {
             }
             assert_eq!(mux.link_state(), LinkState::Closed);
         });
+    }
+
+    /// A wire whose `receive` never waits more than 2 ms, so the reader's own poll adds almost nothing to a close.
+    struct Eager(Wire);
+
+    impl Channel for Eager {
+        fn send(&self, message: &[u8]) -> Result<(), Failure> {
+            self.0.send(message)
+        }
+
+        fn receive(&self, timeout: Option<Duration>) -> Result<Option<Vec<u8>>, Failure> {
+            let most = Duration::from_millis(2);
+            self.0.receive(Some(timeout.map_or(most, |t| t.min(most))))
+        }
+
+        fn close(&self) {}
+    }
+
+    #[test]
+    fn closing_a_mux_does_not_wait_out_the_heartbeat_interval() {
+        let limits = Limits {
+            heartbeat: Some(Heartbeat::new(Duration::from_secs(60), 3)),
+            ..Limits::default()
+        };
+        let (ours, _theirs) = wires();
+        let ours = Eager(ours);
+        let mut worst = Duration::ZERO;
+        for lead in [5u64, 30, 55, 80] {
+            let mut left = None;
+            Mux::run(&ours, Side::Dialed, limits, None, |_| {
+                thread::sleep(Duration::from_millis(lead));
+                left = Some(Instant::now());
+            });
+            worst = worst.max(left.unwrap().elapsed());
+        }
+        // A heartbeat that slept out its 100 ms poll would take most of it for at least one of these start phases.
+        assert!(worst < Duration::from_millis(45), "closing took {worst:?}");
     }
 
     #[test]

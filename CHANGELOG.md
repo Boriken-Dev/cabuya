@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- Closing a `Mux` no longer waits up to 100 ms for its heartbeat: the heartbeat waits on the condition the close notifies. The reader still looks at the stop flag every 100 ms, since a channel's `receive` cannot be woken from outside and the mux does not close the channel. The heartbeat's interval and the wire are unchanged.
+
 ### Added
 
 - `link::serve_with_terminal`: `serve_with` with a `terminal` closure called once when the mux reaches a terminal state, before the call waits for the stream handlers still running, so a host wakes work that does not read its stream and the wait is bounded. `serve_with` is it with a closure that does nothing; its behavior is unchanged.
