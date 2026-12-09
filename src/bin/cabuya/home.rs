@@ -63,11 +63,6 @@ impl Home {
             .map_err(|error| format!("the {name} keys could not be opened: {error}"))
     }
 
-    /// Where VS Code servers are installed for the peers granted `vscode/1`.
-    pub fn vscode_root(&self) -> PathBuf {
-        self.dir.join("vscode")
-    }
-
     /// What each peer may open, in the file `serve` rechecks every second.
     pub fn grants(&self, file: Option<PathBuf>) -> FilePeers {
         FilePeers::new(file.unwrap_or_else(|| self.dir.join("grants.json")))

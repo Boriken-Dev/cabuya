@@ -34,7 +34,6 @@ impl Events for Log {
 
 /// What a listener holds that every connection shares.
 struct Listening<'a> {
-    vscode_root: &'a std::path::Path,
     identity: &'a Identity,
     served: &'a TrustStore,
     grants: &'a FilePeers,
@@ -44,11 +43,8 @@ struct Listening<'a> {
 }
 
 /// The services a peer may open, each decided against its record.
-fn services(vscode_root: &std::path::Path) -> Services {
-    cabuya::vscode::serving(
-        cabuya::forward::serving(Services::default()),
-        cabuya::vscode::Config::new(vscode_root),
-    )
+pub fn services() -> Services {
+    cabuya::forward::serving(Services::default())
 }
 
 /// Shows the desk's PIN where the operator reads it, and says how long it holds.
@@ -126,7 +122,7 @@ fn handle(connection: std::net::TcpStream, proof: &Proof, listening: &Listening<
                 Sealed::new(&channel, done.session).with_check(move || accepted.is_accepted(&peer));
             let host = Host {
                 store: listening.grants,
-                services: &services(listening.vscode_root),
+                services: &services(),
                 events: &Log,
             };
             link::serve(
@@ -169,9 +165,7 @@ pub fn serve(
     grants_file: Option<std::path::PathBuf>,
     pair: bool,
     on_pairing: &[String],
-    vscode_root: Option<std::path::PathBuf>,
 ) -> Result<u8, String> {
-    let vscode_root = vscode_root.unwrap_or_else(|| home.vscode_root());
     let identity = home.identity(method)?;
     let served = home.served()?;
     let grants = home.grants(grants_file);
@@ -187,7 +181,6 @@ pub fn serve(
         flush();
     }
     let listening = Listening {
-        vscode_root: &vscode_root,
         identity: &identity,
         served: &served,
         grants: &grants,
@@ -239,9 +232,7 @@ pub fn pair(
     announce(&listener, &identity)?;
     show_pin(&desk)?;
     flush();
-    let vscode_root = home.vscode_root();
     let listening = Listening {
-        vscode_root: &vscode_root,
         identity: &identity,
         served: &served,
         grants: &grants,

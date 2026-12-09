@@ -17,4 +17,3 @@ nav:
   - Home: index.md
   - The link: link.md
   - The program: cli.md
-  - The VS Code server: vscode.md

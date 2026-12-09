@@ -29,7 +29,7 @@ const CHUNK: usize = 16 * 1024;
 const POLL: Duration = Duration::from_millis(100);
 
 /// Dials `host` as this user and runs `body` over the link, closing it afterwards.
-pub fn linked<R>(
+fn linked<R>(
     home: &Home,
     method: Option<cabuya::auth::Method>,
     host: &Host,

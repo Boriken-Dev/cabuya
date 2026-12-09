@@ -15,9 +15,6 @@ pub mod mux;
 #[cfg_attr(docsrs, doc(cfg(feature = "sealed")))]
 pub mod pairing;
 pub mod peers;
-#[cfg(feature = "vscode")]
-#[cfg_attr(docsrs, doc(cfg(feature = "vscode")))]
-pub mod vscode;
 
 #[cfg(test)]
 mod deadline;

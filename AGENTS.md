@@ -6,10 +6,9 @@ Header-file-style reference for the `cabuya` crate: every public item with its s
 | --- | --- | --- |
 | `sealed` | `auth` and `pairing`; `coqui-peer`, `coqui-peer-noise` and `coqui-peer-webcrypto` (each with `pin`), `coqui-builder` | no |
 | `forward` | `forward`; `socket2`, `coqui-net-acl` | no |
-| `vscode` | `vscode`; `serde`, `sha2`, `getrandom` | no |
-| `cli` | the `cabuya` program (`sealed`, `forward`, `vscode`, `clap`); no library item | no |
+| `cli` | the `cabuya` program (`sealed`, `forward`, `clap`); no library item | no |
 
-MSRV Rust 1.89. Version `0.0.0-alpha.0`, not published. A default build depends on `coqui-transport` (by revision, no default features; its `Channel` and `Failure` are what every link and stream is generic over) and `serde_json`. Nothing is re-exported at the root but `Error`; the public modules are `mux`, `link` and `peers`, with `auth` and `pairing` under `sealed`, `forward` under `forward` and `vscode` under `vscode`. No `unsafe` code.
+MSRV Rust 1.89. Version `0.0.0-alpha.0`, not published. A default build depends on `coqui-transport` (by revision, no default features; its `Channel` and `Failure` are what every link and stream is generic over) and `serde_json`. Nothing is re-exported at the root but `Error`; the public modules are `mux`, `link` and `peers`, with `auth` and `pairing` under `sealed` and `forward` under `forward`. No `unsafe` code.
 
 ## `cabuya::mux`
 
@@ -207,28 +206,6 @@ A stream ended any way but in order resets the connection, so a cut-short transf
 
 Gotchas: whoever can connect to a `listen`er gets what this peer was granted, so bind it to loopback. `Limits::max_message` has to allow 16 KiB. A name is resolved by the side connecting, each time, so a grant on a name trusts that name's DNS.
 
-## `cabuya::vscode` (feature `vscode`)
-
-`vscode/1`: a peer granted `vscode/1` has the serving machine install the VS Code server of a commit, start it on a loopback port and pipe streams to it. The grant is as wide as `tcp/1` (a program runs as the serving user). The server is the vendor's, fetched from its owner with `curl` and unpacked with `tar` (both must exist on the host); its license is accepted by the person (`accept_license`).
-
-```rust
-pub const PROTOCOL: &str = "vscode/1";
-pub enum Op { Prepare, Start, Connect }           // JSON lowercase
-pub struct Request { pub op: Op, pub commit: String, pub quality: String /*stable*/, pub platform: String /*linux*/, pub arch: String /*x64*/, pub flavour: String /*vscode*/, pub url: Option<String>, pub sha256: Option<String>, pub offline: bool, pub accept_license: bool }   // a stream's metadata as JSON; Request::new(op, commit)
-pub enum State { Present, Installed, Upload, Started, Failed }
-pub struct Reply { pub state: State, pub error: Option<String>, pub port: Option<u16>, pub token: Option<String> }   // one message
-pub struct Config { pub root: PathBuf, pub curl: PathBuf, pub tar: PathBuf, pub start_wait: Duration /*60 s*/, pub pump: forward::Options }   // non_exhaustive; Config::new(root)
-pub fn serving(services: Services, config: Config) -> Services
-pub type Archive<'a> = &'a mut dyn FnMut() -> io::Result<Box<dyn Read + Send>>;
-pub fn prepare<C: Channel>(mux: &Mux<'_, C>, request: &Request, archive: Option<Archive<'_>>) -> Result<Reply, Error>   // Present or Installed; the archive only when the host asks for it
-pub fn start<C: Channel>(mux: &Mux<'_, C>, request: &Request) -> Result<Reply, Error>   // port and token
-pub fn connect<'c, C: Channel>(mux: &Mux<'c, C>, request: &Request) -> Result<Stream<'c, C>, Error>
-pub fn listen<C: Channel>(mux: &Mux<'_, C>, listener: &TcpListener, request: &Request, options: &forward::Options) -> io::Result<()>   // a connect stream per connection, until the link ends
-pub enum Error { Link(Failure), Ended(String), Failed(String), NoArchive, Io(io::Error), Answer(String) }   // non_exhaustive; Ended carries a refusal or revocation's reason
-```
-
-Servers live under `<root>/<flavour>-<quality>-<platform>-<arch>/<commit>/`, installed by renaming a finished folder into place. A start leaves `cabuya-token` (0600), `cabuya-server.json` (port, pid) and `cabuya-server.log` there, and finds a running server again by asking its port for `/version`. The server runs in a process group of its own (Unix) and is never stopped by this crate.
-
 ## The `cabuya` program (feature `cli`)
 
 `cargo install --git https://github.com/Boriken-Dev/cabuya --features cli`; the binary adds no library item. Global options: `--home DIR` (else `CABUYA_HOME`, else `%APPDATA%\cabuya` on Windows, `$XDG_CONFIG_HOME/cabuya` or `~/.config/cabuya`), `--method noise|webcrypto` (only for an identity that does not exist yet), `--grants FILE` (for `serve`, `pair`, `grant` and `revoke`; default `grants.json` in the folder). The folder holds `identity`, `served/` and `dialed/` (coqui-peer trust stores), `grants.json` (`FilePeers`) and `hosts.json`.
@@ -242,11 +219,10 @@ cabuya grant PEER TOKEN...      # TOKEN: a protocol, or tcp/1:HOST:PORT (a Rule)
 cabuya revoke PEER [TOKEN...]   # no TOKEN: drops the peer's record and its key
 cabuya connect HOST (TARGET | --stream PROTOCOL [--metadata TEXT])   # one stream on stdin/stdout; an ssh ProxyCommand
 cabuya forward HOST --local [ADDR:]PORT=TARGET ...                   # prints "listening ADDR TARGET"; ends when the link does
-cabuya vscode HOST --commit COMMIT [--accept-license] [--upload FILE | --offline] [--url URL] [--sha256 HEX] [--local ADDR=127.0.0.1:0]   # prints prepared/token/listening lines, then carries each local connection to the host's VS Code server; exit 2 when the link ends
 cabuya hosts | cabuya forget NAME
 ```
 
-Gotchas: a link is `u32` little-endian length-prefixed messages over TCP, proved with the pinned key of the named host (`dialed/`), so a host that presents another key is refused. `serve [--vscode-root DIR]` offers `vscode/1` under that folder (default `vscode` in the home). `serve` re-reads the grants file on every question and re-checks running streams each second, and a revoked key ends them (`Revoked`). A PIN lasts ten minutes and one attempt. Exit codes: 0 done, 2 any failure with its reason on stderr. One identity has one method, so a host of the other method needs another `--home`. The program does not reconnect.
+Gotchas: a link is `u32` little-endian length-prefixed messages over TCP, proved with the pinned key of the named host (`dialed/`), so a host that presents another key is refused. `serve` re-reads the grants file on every question and re-checks running streams each second, and a revoked key ends them (`Revoked`). A PIN lasts ten minutes and one attempt. Exit codes: 0 done, 2 any failure with its reason on stderr. One identity has one method, so a host of the other method needs another `--home`. The program does not reconnect.
 
 ## Errors
 
