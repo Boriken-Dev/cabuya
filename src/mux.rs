@@ -537,7 +537,7 @@ impl<'c, C: Channel> Mux<'c, C> {
             channel,
             shared: Arc::clone(&shared),
         };
-        thread::scope(|scope| {
+        let result = thread::scope(|scope| {
             let reader = Reader {
                 channel,
                 shared: &shared,
@@ -553,7 +553,12 @@ impl<'c, C: Channel> Mux<'c, C> {
                 channel,
             };
             body(&mux)
-        })
+        });
+        // The reader is gone. `wake` leaves a mark that the caller's next `receive` would answer with one early `Failure::Timeout`
+        // unless the reader's own `receive` took it, which it does not when it was between two reads: cancel it, so that
+        // `receive` waits as its timeout says.
+        channel.unwake();
+        result
     }
 
     /// Opens a stream. See [`Mux::open_with`].
