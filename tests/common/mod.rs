@@ -23,3 +23,5 @@ pub fn within(seconds: u64) -> Deadline {
     });
     Deadline(stop)
 }
+
+pub mod standin;

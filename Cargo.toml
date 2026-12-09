@@ -20,8 +20,10 @@ default = []
 sealed = ["dep:coqui-peer", "dep:coqui-builder", "dep:coqui-peer-noise", "dep:coqui-peer-webcrypto"]
 # `tcp/1`: a TCP connection per stream.
 forward = ["dep:socket2", "dep:coqui-net-acl"]
+# `vscode/1`: the VS Code server of a machine, prepared, started and reached through streams.
+vscode = ["forward", "dep:serde", "dep:sha2", "dep:getrandom"]
 # The `cabuya` program: pairing, serving, connecting and forwarding from a command line.
-cli = ["sealed", "forward", "dep:clap"]
+cli = ["sealed", "forward", "vscode", "dep:clap"]
 
 [dependencies]
 coqui-transport = { git = "https://github.com/Boriken-Dev/coqui-transport", rev = "d56563aa882f5ec4c4637fb0611a91ffac605d5b", default-features = false }
@@ -35,6 +37,11 @@ coqui-peer-noise = { git = "https://github.com/Boriken-Dev/coqui-peer-noise", re
 socket2 = { version = "0.6", optional = true }
 # Address networks and port ranges, for the targets a `tcp/1` grant may name by pattern.
 coqui-net-acl = { git = "https://github.com/Boriken-Dev/coqui-net-acl", rev = "839435acc29b76ec0190b7099f870863313d3fcd", optional = true }
+
+# `vscode/1`'s requests and answers, the archive's digest, and the connection token.
+serde = { version = "1", features = ["derive"], optional = true }
+sha2 = { version = "0.10", optional = true }
+getrandom = { version = "0.3", optional = true }
 
 # The program's command line, with only what its derive needs.
 clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context"], optional = true }
@@ -77,6 +84,10 @@ required-features = ["cli"]
 [[test]]
 name = "cli"
 required-features = ["cli"]
+
+[[test]]
+name = "vscode"
+required-features = ["vscode"]
 
 [[test]]
 name = "pairing"

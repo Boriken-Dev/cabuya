@@ -10,6 +10,7 @@ mod grants;
 mod home;
 mod pair;
 mod serve;
+mod vscode;
 mod wire;
 
 use std::path::PathBuf;
@@ -21,6 +22,7 @@ use coqui_peer::PeerId;
 
 use crate::dial::{Mapping, Wanted};
 use crate::home::Home;
+use crate::vscode::VscodeArgs;
 
 #[derive(Parser, Debug)]
 #[command(version, about)]
@@ -73,6 +75,8 @@ enum Command {
         #[arg(long = "local", value_name = "MAPPING", required = true)]
         mappings: Vec<Mapping>,
     },
+    /// Prepare and start the VS Code server on a paired host, and listen on a local port that reaches it.
+    Vscode(VscodeArgs),
     /// List the hosts this user has paired with.
     Hosts,
     /// Forget a host: it is no longer dialed. Its own record of this key is its operator's.
@@ -115,6 +119,9 @@ struct ServeArgs {
     /// With `--pair`: each protocol or `tcp/1:RULE` the paired peer is granted at once.
     #[arg(long = "grant", value_name = "GRANT", requires = "pair")]
     pair_grants: Vec<String>,
+    /// The folder VS Code servers are installed under for peers granted `vscode/1`. Default: `vscode` in the folder of the keys.
+    #[arg(long, value_name = "DIR")]
+    vscode_root: Option<PathBuf>,
 }
 
 #[derive(Args, Debug)]
@@ -152,6 +159,7 @@ fn run(cli: Cli) -> Result<u8, String> {
             grants_file,
             args.pair,
             &args.pair_grants,
+            args.vscode_root,
         ),
         Command::Grant { peer, tokens } => {
             grants::add(&home.grants(grants_file), peer, &tokens).map(|()| 0)
@@ -171,6 +179,7 @@ fn run(cli: Cli) -> Result<u8, String> {
             dial::connect(&home, method, &args.host, &wanted)
         }
         Command::Forward { host, mappings } => dial::forward(&home, method, &host, &mappings),
+        Command::Vscode(args) => vscode::run(&home, method, &args),
         Command::Hosts => {
             for (name, host) in home.hosts()? {
                 println!("{name} {} {}", host.peer, host.address);
