@@ -107,7 +107,10 @@ pub fn stop_servers(root: &Path) {
                 continue;
             };
             let _ = if cfg!(windows) {
-                Command::new("taskkill").args(["/PID", &pid, "/F"]).output()
+                // The recorded process is the script's shell, and the server is its child: end the tree.
+                Command::new("taskkill")
+                    .args(["/PID", &pid, "/T", "/F"])
+                    .output()
             } else {
                 Command::new("kill").arg(&pid).output()
             };
