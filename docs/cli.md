@@ -63,6 +63,14 @@ cabuya forward box --local 8022=127.0.0.1:22 --local 0=db.lan:5432
 
 listens on each local port (loopback unless an address is given, `0` picks one and prints it as `listening ADDRESS TARGET`) and opens a `tcp/1` stream per connection, until the link ends. It warns when an address is not loopback, since whoever connects there gets what this key was granted. It does not reconnect: a caller that wants that runs it again.
 
+## `vscode`
+
+```sh
+cabuya vscode box --commit COMMIT --accept-license
+```
+
+prepares and starts the VS Code server of that commit on the host and listens on a local port that reaches it, one stream per connection, until the link ends (exit 2). It prints `prepared present|installed`, `token TOKEN` and `listening ADDRESS`. The host must grant `vscode/1` (`cabuya grant PEER vscode/1`, or `--grant vscode/1` when pairing) and `cabuya serve` offers it under `--vscode-root`. `--upload FILE` sends a server archive when the host cannot download one, `--url` and `--sha256` name where the host downloads from and the digest it checks, and `--flavour vscodium` is the VSCodium server. [`vscode/1`](vscode.md) says what it does.
+
 ## The other commands
 
 `cabuya id` prints this user's peer id and method. `cabuya hosts` lists the paired hosts, and `cabuya forget NAME` removes one.

@@ -32,7 +32,8 @@ cargo add cabuya --git https://github.com/Boriken-Dev/cabuya
 | --- | --- | --- |
 | `sealed` | `auth` and `pairing`, with `coqui-peer`, `coqui-peer-noise` and `coqui-peer-webcrypto` | no |
 | `forward` | `forward`, with `socket2` and `coqui-net-acl` | no |
-| `cli` | the `cabuya` program (`sealed`, `forward` and `clap`) | no |
+| `vscode` | `vscode`, with `serde`, `sha2` and `getrandom` | no |
+| `cli` | the `cabuya` program (`sealed`, `forward`, `vscode` and `clap`) | no |
 
 Without a feature the crate needs only `coqui-transport` and `serde_json`: a streams-only user carries no cryptography.
 
@@ -95,6 +96,7 @@ cabuya pair --join HOST:7711 --name box --pin PIN   # on this one
 | `auth` (`sealed`) | identities, proof by Noise or WebCrypto, and the sealed channel |
 | `pairing` (`sealed`) | PIN pairing over any channel |
 | `forward` (`forward`) | `tcp/1`: a TCP connection per stream |
+| `vscode` (`vscode`) | `vscode/1`: install, start and reach the VS Code server of a machine through streams |
 
 ## Development
 
