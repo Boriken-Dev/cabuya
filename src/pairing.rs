@@ -15,6 +15,8 @@
 use core::cell::Cell;
 use std::io;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use coqui_peer::pair::{DeskLimits, Paired, Pairing, PairingDesk, PairingOptions, Pin, PinRole};
@@ -368,5 +370,118 @@ impl<T> core::fmt::Debug for Answered<T> {
 impl core::fmt::Debug for PairingHost<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("PairingHost").finish_non_exhaustive()
+    }
+}
+
+/// One connection to be paired, run to its end on a thread of its own: what pairing it gives (the peer, or whatever the caller
+/// makes of a pairing), or why it did not.
+pub type Job<T> = Box<dyn FnOnce() -> Result<T, String> + Send>;
+
+/// How long [`wait_for_pairing`] waits, how many connections it pairs at once, and what ends it early.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct Waiting {
+    /// How long the PIN waits for a connection to use it. At most the PIN's own life matters: a spent or expired PIN ends the
+    /// wait first. Default ten minutes.
+    pub timeout: Duration,
+    /// Connections paired at once; one past it is dropped unanswered. Default 16.
+    pub max_runs: usize,
+    /// Raised to end the wait with the PIN unused.
+    pub cancelled: Option<Arc<AtomicBool>>,
+}
+
+impl Default for Waiting {
+    fn default() -> Self {
+        Self {
+            timeout: Duration::from_secs(600),
+            max_runs: 16,
+            cancelled: None,
+        }
+    }
+}
+
+/// Why [`wait_for_pairing`] ended without a pairing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Ended {
+    /// [`Waiting::cancelled`] was raised.
+    Cancelled,
+    /// [`Waiting::timeout`] passed.
+    TimedOut,
+    /// A connection failed and the desk's PIN is no longer shown: it was used up or expired.
+    PinSpent,
+    /// `accept` failed; the text is its own.
+    Accept(String),
+}
+
+impl core::fmt::Display for Ended {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Cancelled => f.write_str("pairing was cancelled"),
+            Self::TimedOut => f.write_str("nobody paired in time"),
+            Self::PinSpent => f.write_str("the PIN is used up or expired: start again"),
+            Self::Accept(why) => f.write_str(why),
+        }
+    }
+}
+
+impl core::error::Error for Ended {}
+
+/// The responder's loop for a PIN already shown on `desk` (`desk.show_pin()`): takes connections from `accept`, runs each
+/// [`Job`] on a thread of its own so one that connects and says nothing costs neither the PIN nor the wait, and returns the
+/// first pairing that succeeds. A job normally calls [`respond`] and then does what else the caller needs of a paired key.
+///
+/// `accept` returns `Ok(None)` when no connection came, and must return within a moment (the loop looks at the clock and
+/// [`Waiting::cancelled`] between calls); `Err` ends the wait. `failed` hears the text of each job that failed, then the wait
+/// goes on unless the desk's PIN is no longer shown. Jobs still running when this returns go on to their ends; the PIN is not
+/// cleared here (`desk.clear_pin()`).
+///
+/// # Errors
+///
+/// [`Ended`]: cancelled, timed out, the PIN used up or expired, or `accept` failed.
+pub fn wait_for_pairing<T: Send + 'static>(
+    desk: &PairingDesk,
+    waiting: &Waiting,
+    mut accept: impl FnMut() -> Result<Option<Job<T>>, String>,
+    mut failed: impl FnMut(&str),
+) -> Result<T, Ended> {
+    let until = Instant::now() + waiting.timeout;
+    let (report, reports) = mpsc::channel::<Result<T, String>>();
+    let running = Arc::new(AtomicUsize::new(0));
+    loop {
+        if waiting
+            .cancelled
+            .as_ref()
+            .is_some_and(|cancelled| cancelled.load(Ordering::SeqCst))
+        {
+            return Err(Ended::Cancelled);
+        }
+        while let Ok(result) = reports.try_recv() {
+            match result {
+                Ok(paired) => return Ok(paired),
+                Err(why) => {
+                    failed(&why);
+                    if desk.shown_pin().is_none() {
+                        return Err(Ended::PinSpent);
+                    }
+                }
+            }
+        }
+        if Instant::now() >= until {
+            return Err(Ended::TimedOut);
+        }
+        let Some(job) = accept().map_err(Ended::Accept)? else {
+            continue;
+        };
+        if running.fetch_add(1, Ordering::SeqCst) >= waiting.max_runs {
+            running.fetch_sub(1, Ordering::SeqCst);
+            continue;
+        }
+        let (report, running) = (report.clone(), Arc::clone(&running));
+        std::thread::spawn(move || {
+            let result = job();
+            running.fetch_sub(1, Ordering::SeqCst);
+            let _ = report.send(result);
+        });
     }
 }

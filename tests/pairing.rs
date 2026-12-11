@@ -395,3 +395,150 @@ fn the_javascript_module_with_a_wrong_pin_pairs_nobody() {
     assert!(accepted_methods(&store).is_empty());
     assert!(child.wait().unwrap().success());
 }
+
+/// A job that fails with `why`.
+fn failing(why: &str) -> pairing::Job<String> {
+    let why = why.to_owned();
+    Box::new(move || Err(why))
+}
+
+#[test]
+fn the_wait_returns_the_first_pairing_and_reports_each_failed_attempt() {
+    let _deadline = common::within(120);
+    let dir = Dir::new("wait");
+    let server = Identity::generate(Method::DEFAULT).unwrap();
+    let client = Identity::generate(Method::DEFAULT).unwrap();
+    let client_id = client.peer_id().to_string();
+    let (server_store, client_store) = (Arc::new(dir.store("server")), dir.store("client"));
+    let desk = pairing::desk().unwrap();
+    let pin = desk.show_pin().unwrap().pin;
+    let (near, far) = wires();
+    let (near, far) = (Arc::new(near), Arc::new(far));
+    let mut jobs: Vec<pairing::Job<String>> = Vec::new();
+    jobs.push(failing("a scanner"));
+    {
+        let (desk, server, store, far) = (
+            desk.clone(),
+            server.clone(),
+            Arc::clone(&server_store),
+            Arc::clone(&far),
+        );
+        jobs.push(Box::new(move || {
+            pairing::respond(&*far, &server, &store, &desk, None, SHORT)
+                .map(|paired| coqui_peer::KeyMaterial::id(&paired.peer).to_string())
+                .map_err(|error| error.to_string())
+        }));
+    }
+    let joining = thread::spawn(move || pairing::join(&*near, &client, pin, &client_store, SHORT));
+    let mut jobs = jobs.into_iter();
+    let mut failed = Vec::new();
+    let peer = pairing::wait_for_pairing(
+        &desk,
+        &pairing::Waiting::default(),
+        || Ok(jobs.next()),
+        |why| failed.push(why.to_owned()),
+    )
+    .unwrap();
+    joining.join().unwrap().unwrap();
+    assert_eq!(peer, client_id);
+    assert_eq!(failed, ["a scanner"]);
+    assert_eq!(accepted_methods(&server_store).len(), 1);
+}
+
+#[test]
+fn the_wait_ends_when_a_failed_attempt_leaves_no_pin() {
+    let desk = pairing::desk().unwrap();
+    desk.show_pin().unwrap();
+    let mut once = Some(desk.clone());
+    let ended = pairing::wait_for_pairing(
+        &desk,
+        &pairing::Waiting::default(),
+        || {
+            Ok(once.take().map(|desk| -> pairing::Job<String> {
+                Box::new(move || {
+                    desk.clear_pin();
+                    Err("burned".to_owned())
+                })
+            }))
+        },
+        |_| {},
+    );
+    assert_eq!(ended, Err(pairing::Ended::PinSpent));
+}
+
+#[test]
+fn the_wait_ends_at_its_timeout_when_cancelled_and_when_accept_fails() {
+    let desk = pairing::desk().unwrap();
+    desk.show_pin().unwrap();
+    let idle = || Ok::<Option<pairing::Job<String>>, String>(None);
+    let mut waiting = pairing::Waiting::default();
+    waiting.timeout = Duration::from_millis(150);
+    let started = Instant::now();
+    assert_eq!(
+        pairing::wait_for_pairing(&desk, &waiting, idle, |_| {}),
+        Err(pairing::Ended::TimedOut)
+    );
+    assert!(started.elapsed() >= Duration::from_millis(150));
+
+    let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let mut waiting = pairing::Waiting::default();
+    waiting.cancelled = Some(Arc::clone(&cancelled));
+    assert_eq!(
+        pairing::wait_for_pairing(&desk, &waiting, idle, |_| {}),
+        Err(pairing::Ended::Cancelled)
+    );
+
+    let broken = || Err::<Option<pairing::Job<String>>, String>("the door closed".to_owned());
+    assert_eq!(
+        pairing::wait_for_pairing(&desk, &pairing::Waiting::default(), broken, |_| {}),
+        Err(pairing::Ended::Accept("the door closed".to_owned()))
+    );
+}
+
+#[test]
+fn a_connection_past_the_runs_allowed_is_dropped_unrun() {
+    let desk = pairing::desk().unwrap();
+    desk.show_pin().unwrap();
+    let ran = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut waiting = pairing::Waiting::default();
+    waiting.max_runs = 1;
+    waiting.timeout = Duration::from_secs(5);
+    let mut offered = 0;
+    let (ran_in, release_in) = (Arc::clone(&ran), Arc::clone(&release));
+    let paired = pairing::wait_for_pairing(
+        &desk,
+        &waiting,
+        || {
+            offered += 1;
+            match offered {
+                // The first holds its run until the second has been offered and dropped.
+                1 => {
+                    let (ran, release) = (Arc::clone(&ran_in), Arc::clone(&release_in));
+                    Ok(Some(Box::new(move || {
+                        ran.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        while !release.load(std::sync::atomic::Ordering::SeqCst) {
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        Ok("first".to_owned())
+                    }) as pairing::Job<String>))
+                }
+                2 => {
+                    let ran = Arc::clone(&ran_in);
+                    Ok(Some(Box::new(move || {
+                        ran.fetch_add(10, std::sync::atomic::Ordering::SeqCst);
+                        Ok("second".to_owned())
+                    }) as pairing::Job<String>))
+                }
+                _ => {
+                    release_in.store(true, std::sync::atomic::Ordering::SeqCst);
+                    thread::sleep(Duration::from_millis(5));
+                    Ok(None)
+                }
+            }
+        },
+        |_| {},
+    );
+    assert_eq!(paired, Ok("first".to_owned()));
+    assert_eq!(ran.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
