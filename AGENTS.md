@@ -138,8 +138,8 @@ pub fn Proof::non_defaults(&self) -> Vec<NonDefault>             // coqui_builde
 pub enum Session { WebCrypto(..), Noise(..) }                    // From both; method(), id(), export(label, out)
 pub enum ProofError { WebCrypto(..), Noise(..) }                 // the method's own error
 
-pub fn prove<M: coqui_peer::Method, C: Channel>(method: &M, channel: &C, limit: Duration, max_message: usize) -> Result<Established<<M::Handshake as Handshake>::Output>, Error>
-pub fn prove_out<M: coqui_peer::Method, C: Channel>(method: &M, channel: &C, limit: Duration, max_message: usize) -> Result<Established<<M::Handshake as Handshake>::Output>, Error>
+pub fn prove<M: coqui_peer::Method, C: Channel>(method: &M, channel: &C, limit: Duration, session_message: usize) -> Result<Established<<M::Handshake as Handshake>::Output>, Error>
+pub fn prove_out<M: coqui_peer::Method, C: Channel>(method: &M, channel: &C, limit: Duration, session_message: usize) -> Result<Established<<M::Handshake as Handshake>::Output>, Error>
 pub struct Sealed<'a, C>;   // impl Channel
 pub fn Sealed::new(channel: &'a C, session: impl Into<Session>) -> Sealed<'a, C>   // a session of either method
 pub const fn Sealed::method(&self) -> Method
@@ -151,7 +151,7 @@ pub const fn Sealed::with_check_every(self, recheck: Duration) -> Sealed<'a, C> 
 
 An endpoint proves by one method, chosen when it is built: nothing on the wire names it and nothing negotiates it. A peer of the other method fails the handshake; the responder's `Error::OtherMethod` names both methods, from the shape of the first message (WebCrypto's is JSON, Noise's 32 bytes), and the side that connected sees only the connection end, as `Error::Channel`. A peer id is the hash of a key of one type, so only its own method proves it: store the method with the id, and never fall back on a failure.
 
-`create_identity` never replaces a file. `prove` answers and `prove_out` connects, within `limit`, refusing a message over 3072 bytes, and set the channel's limit to `max_message` before the proof's last message goes out: size it with `Method::record_length`. `Sealed::set_max_message(n)` sets the channel's to its method's `record_length(n)`. Under Noise that is the worst case at any key limit the sender runs: 19 bytes per part of 65,518 bytes, and 19 more per part for a change of key in front of it (9,766 at 16 MiB), since a receiver cannot know the sender's limit.
+`create_identity` never replaces a file. `prove` answers and `prove_out` connects, within `limit`, refusing a message over 3072 bytes, and set the channel's limit to `session_message` (the established session's message limit, not the proof's own 3072-byte bound) before the proof's last message goes out: size it with `Method::record_length`. `Sealed::set_max_message(n)` sets the channel's to its method's `record_length(n)`. Under Noise that is the worst case at any key limit the sender runs: 19 bytes per part of 65,518 bytes, and 19 more per part for a change of key in front of it (9,766 at 16 MiB), since a receiver cannot know the sender's limit.
 
 ## `cabuya::pairing` (feature `sealed`)
 
@@ -166,7 +166,7 @@ pub fn join_shared<C: Channel>(channel: &C, identity: &Identity, pin: Pin, store
 pub struct PairingHost<'a> { pub identity: &'a Identity, pub store: &'a TrustStore, pub desk: &'a PairingDesk }   // Clone, Copy
 pub enum Answered<T> { Paired(Paired), Proven(Established<T>) }   // non_exhaustive
 pub struct Unanswered { pub pairing: bool, pub error: Error }   // non_exhaustive, Display, Error: pairing is true when the joiner sent MARKER, so a refusal of a pairing is never read as a failed proof
-pub fn answer<M: coqui_peer::Method, C: Channel>(channel: &C, method: &M, max_message: usize, pairing: Option<PairingHost<'_>>, source: Option<SocketAddr>, limit: Duration) -> Result<Answered<..>, Unanswered>   // reads the first message: MARKER runs respond (None: the joiner is sent away unanswered), anything else prove(method, ..) with that message kept; limit bounds both
+pub fn answer<M: coqui_peer::Method, C: Channel>(channel: &C, method: &M, session_message: usize, pairing: Option<PairingHost<'_>>, source: Option<SocketAddr>, limit: Duration) -> Result<Answered<..>, Unanswered>   // reads the first message: MARKER runs respond (None: the joiner is sent away unanswered), anything else prove(method, ..) with that message kept; limit bounds both
 pub type Job<T> = Box<dyn FnOnce() -> Result<T, String> + Send>   // one accepted connection, paired on a thread of its own
 pub struct Waiting { pub timeout: Duration, pub max_runs: usize, pub cancelled: Option<Arc<AtomicBool>> }   // non_exhaustive, Default: ten minutes, 16 runs at once, no cancel flag
 pub enum Ended { Cancelled, TimedOut, PinSpent, Accept(String) }   // non_exhaustive, Display, Error

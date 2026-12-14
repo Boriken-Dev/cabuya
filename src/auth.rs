@@ -754,9 +754,9 @@ impl Opener {
     }
 }
 
-/// Runs the responder's side of the proof on `channel`, within `limit`, and gives a peer that proved itself `max_message`
+/// Runs the responder's side of the proof on `channel`, within `limit`, and gives a peer that proved itself `session_message`
 /// from before the last message of the proof goes out, so the peer's first message after that meets the new limit. Size
-/// `max_message` with [`Method::record_length`].
+/// `session_message` with [`Method::record_length`].
 ///
 /// # Errors
 ///
@@ -766,10 +766,10 @@ pub fn prove<M: coqui_peer::Method, C: Channel>(
     method: &M,
     channel: &C,
     limit: Duration,
-    max_message: usize,
+    session_message: usize,
 ) -> Result<Established<<M::Handshake as Handshake>::Output>, Error> {
     let proof = method.respond(None).map_err(proof_failed)?;
-    drive(proof, method.name(), channel, limit, max_message)
+    drive(proof, method.name(), channel, limit, session_message)
 }
 
 /// [`prove`], as the side that connected. A peer that proves by another method ends the connection, which this reports as the
@@ -782,10 +782,10 @@ pub fn prove_out<M: coqui_peer::Method, C: Channel>(
     method: &M,
     channel: &C,
     limit: Duration,
-    max_message: usize,
+    session_message: usize,
 ) -> Result<Established<<M::Handshake as Handshake>::Output>, Error> {
     let proof = method.initiate().map_err(proof_failed)?;
-    drive(proof, method.name(), channel, limit, max_message)
+    drive(proof, method.name(), channel, limit, session_message)
 }
 
 fn proof_failed(error: impl fmt::Display) -> Error {
@@ -822,7 +822,7 @@ fn drive<H: Handshake, C: Channel>(
     ours: &str,
     channel: &C,
     limit: Duration,
-    max_message: usize,
+    session_message: usize,
 ) -> Result<Established<H::Output>, Error> {
     let deadline = Instant::now() + limit;
     let mut first = true;
@@ -833,7 +833,7 @@ fn drive<H: Handshake, C: Channel>(
         }
         let complete = proof.is_complete();
         if complete {
-            channel.set_max_message(max_message);
+            channel.set_max_message(session_message);
         }
         for out in &outgoing {
             channel.send(out)?;

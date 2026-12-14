@@ -316,7 +316,7 @@ impl core::error::Error for Unanswered {}
 pub fn answer<M: coqui_peer::Method, C: Channel>(
     channel: &C,
     method: &M,
-    max_message: usize,
+    session_message: usize,
     pairing: Option<PairingHost<'_>>,
     source: Option<SocketAddr>,
     limit: Duration,
@@ -349,7 +349,7 @@ pub fn answer<M: coqui_peer::Method, C: Channel>(
         .map_err(unanswered)
     } else {
         let channel = Prefilled::new(channel, first);
-        prove(method, &channel, left, max_message)
+        prove(method, &channel, left, session_message)
             .map(Answered::Proven)
             .map_err(|error| Unanswered {
                 pairing: false,
