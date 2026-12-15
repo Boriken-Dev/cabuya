@@ -1621,7 +1621,7 @@ mod tests {
                 .to_string()
                 .contains("idle_max")
         );
-        // Weaker or slower values are meaningful: nothing here is a floor or a ceiling.
+        // Smaller or slower values are meaningful: nothing here is a floor or a ceiling.
         let mut options = defaults;
         options.chunk = 1;
         options.connect_timeout = Duration::from_nanos(1);
