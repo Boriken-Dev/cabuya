@@ -24,17 +24,17 @@ forward = ["dep:socket2", "dep:coqui-net-acl"]
 cli = ["sealed", "forward", "dep:clap"]
 
 [dependencies]
-coqui-transport = { git = "https://github.com/Boriken-Dev/coqui-transport", rev = "996d917b6bed237fe0a54b6a05bdcdd1dd307a62", default-features = false }
+coqui-transport = { git = "https://github.com/Boriken-Dev/coqui-transport", rev = "3eb6ba03b4b9dbc1020d6847ab6452bc19d5019a", default-features = false }
 serde_json = "1"
-coqui-peer = { git = "https://github.com/Boriken-Dev/coqui-peer", rev = "be72492c89a5a657deb8027aee3c6db27ac14b2f", optional = true }
-coqui-builder = { git = "https://github.com/Boriken-Dev/coqui-builder", rev = "c1875f8276bd6366c38e9133fdb1181a0ffbaaad", optional = true }
-coqui-peer-webcrypto = { git = "https://github.com/Boriken-Dev/coqui-peer-webcrypto", rev = "d5e8cc4792f7d6e69921822da59ee6e10324cb9a", features = ["pin"], optional = true }
+coqui-peer = { git = "https://github.com/Boriken-Dev/coqui-peer", rev = "b3129d7491a8d041f7e03b483f0bdf5b48abe6fb", optional = true }
+coqui-builder = { git = "https://github.com/Boriken-Dev/coqui-builder", rev = "fe34266ebf4d5d80ea083bfe28b7683304587fda", optional = true }
+coqui-peer-webcrypto = { git = "https://github.com/Boriken-Dev/coqui-peer-webcrypto", rev = "23b104f51181a5f8ddd5f1a63b4adcc68e9bf624", features = ["pin"], optional = true }
 # The Noise method, with `pin` for PIN pairing inside its session.
-coqui-peer-noise = { git = "https://github.com/Boriken-Dev/coqui-peer-noise", rev = "ed93715e900b68b040db6e8f8dcdf1a60a38b182", features = ["pin"], optional = true }
+coqui-peer-noise = { git = "https://github.com/Boriken-Dev/coqui-peer-noise", rev = "c82fcee06a4335e5c7e314fe5a24f23b719fc01b", features = ["pin"], optional = true }
 # Ending a connection with a reset, which std cannot do.
 socket2 = { version = "0.6", optional = true }
 # Address networks and port ranges, for the targets a `tcp/1` grant may name by pattern.
-coqui-net-acl = { git = "https://github.com/Boriken-Dev/coqui-net-acl", rev = "839435acc29b76ec0190b7099f870863313d3fcd", optional = true }
+coqui-net-acl = { git = "https://github.com/Boriken-Dev/coqui-net-acl", rev = "5dde160a0e116d6f1486f717cc44448ad3415f5b", optional = true }
 
 # The program's command line, with only what its derive needs.
 clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context"], optional = true }
@@ -58,7 +58,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 
 # One PeerId type across the graph needs one source.
 [patch.crates-io]
-coqui-peer = { git = "https://github.com/Boriken-Dev/coqui-peer", rev = "be72492c89a5a657deb8027aee3c6db27ac14b2f" }
+coqui-peer = { git = "https://github.com/Boriken-Dev/coqui-peer", rev = "b3129d7491a8d041f7e03b483f0bdf5b48abe6fb" }
 
 [lints.rust]
 missing_docs = "warn"
