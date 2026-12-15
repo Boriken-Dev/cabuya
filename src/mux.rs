@@ -1468,7 +1468,7 @@ mod tests {
             Limits::default(),
             |mux| {
                 let incoming = accepted(mux);
-                assert_eq!(incoming.protocol, "dev.boriken.ai6/tether");
+                assert_eq!(incoming.protocol, "org.example/tether");
                 assert_eq!(
                     incoming.stream.receive(WAIT).unwrap().unwrap(),
                     b"from the side that answered"
@@ -1476,7 +1476,7 @@ mod tests {
                 thread::sleep(Duration::from_millis(50));
             },
             |mux| {
-                let stream = mux.open("dev.boriken.ai6/tether").unwrap();
+                let stream = mux.open("org.example/tether").unwrap();
                 stream.send(b"from the side that answered").unwrap();
                 thread::sleep(Duration::from_millis(50));
             },
@@ -2671,7 +2671,7 @@ mod tests {
 
     #[test]
     fn a_protocol_token_can_go_in_a_record_as_it_is() {
-        for good in ["acp/1", "a2a/1", "mcp", "tcp/1", "dev.boriken.ai6/tether"] {
+        for good in ["acp/1", "a2a/1", "mcp", "tcp/1", "org.example/tether"] {
             assert!(valid_protocol(good), "{good}");
         }
         for bad in ["", "a b", "a,b", "a=b", "\u{e9}", &"x".repeat(65)] {

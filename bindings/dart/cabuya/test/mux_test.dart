@@ -120,7 +120,7 @@ void main() {
       'a2a/1',
       'mcp',
       'tcp/1',
-      'dev.boriken.ai6/tether',
+      'org.example/tether',
     ]) {
       expect(validProtocol(good), isTrue, reason: good);
     }
@@ -171,10 +171,10 @@ void main() {
 
   test('either side opens streams, whoever connected', () async {
     final (client, server) = _pair();
-    final stream = await server.open('dev.boriken.ai6/tether');
+    final stream = await server.open('org.example/tether');
     await stream.send(_bytes('from the side that answered'));
     final incoming = (await client.accept().timeout(_wait))!;
-    expect(incoming.protocol, 'dev.boriken.ai6/tether');
+    expect(incoming.protocol, 'org.example/tether');
     expect(
       utf8.decode((await incoming.receive().timeout(_wait))!),
       'from the side that answered',

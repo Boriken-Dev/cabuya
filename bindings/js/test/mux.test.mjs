@@ -43,7 +43,7 @@ test('a first message opening a mux is told from plain ACP', () => {
 });
 
 test('a protocol token can go in a record as it is', () => {
-  for (const good of ['acp/1', 'a2a/1', 'mcp', 'tcp/1', 'dev.boriken.ai6/tether']) assert.ok(validProtocol(good), good);
+  for (const good of ['acp/1', 'a2a/1', 'mcp', 'tcp/1', 'org.example/tether']) assert.ok(validProtocol(good), good);
   for (const bad of ['', 'a b', 'a,b', 'a=b', 'é', 'x'.repeat(65), 7]) assert.ok(!validProtocol(bad), String(bad));
 });
 
@@ -190,10 +190,10 @@ test('either side opens streams, whoever connected', async () => {
   const { dialed, answered } = pair();
   const client = createMux(dialed, { side: 'dialed' });
   const server = createMux(answered, { side: 'answered' });
-  const stream = await server.open('dev.boriken.ai6/tether');
+  const stream = await server.open('org.example/tether');
   await stream.send('from the side that answered');
   const incoming = await within(client.accept());
-  assert.equal(incoming.protocol, 'dev.boriken.ai6/tether');
+  assert.equal(incoming.protocol, 'org.example/tether');
   assert.equal(text(await within(incoming.receive())), 'from the side that answered');
 });
 
