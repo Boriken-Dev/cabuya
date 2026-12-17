@@ -35,6 +35,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
-- `coqui-transport`, `coqui-peer`, `coqui-peer-noise`, `coqui-peer-webcrypto`, `coqui-net-acl` and `coqui-builder` are at revisions 3eb6ba0, b3129d7, c82fcee, 23b104f, 5dde160 and fe34266.
+- `coqui-transport`, `coqui-peer`, `coqui-peer-noise`, `coqui-peer-webcrypto`, `coqui-net-acl` and `coqui-builder` are at revisions 0474d3d, 7749031, 4e11bf8, aeddc23, 7c06983 and 8b640c3.
 - The project is renamed from `coqui-link` to `cabuya`: the repository is `Boriken-Dev/cabuya`, the crate and the JavaScript package are `cabuya` (`cabuya::` in Rust), the Dart package is `cabuya`, and `pairing::MARKER` is `cabuya/pairing/1`. A joiner and a listener of different names do not recognise each other's marker, so both sides move together. Frames, protocol names (`link/1`, `tcp/1`) and the vectors are unchanged. The test environment variables are `CABUYA_TEST_NODE`, `CABUYA_TEST_NOISE` and `CABUYA_SOURCE_VECTORS`.
 - The VS Code remote server (`vscode/1` and `cabuya vscode`, listed under Added for a moment on the way to this release) is not part of Cabuya: it is `bohio remote vscode` and the `bohio-vscode/1` protocol in the Bohío repository (`Boriken-Dev/bohio`), which already runs programs and reaches files on a host under its own grants. Cabuya is the link only: its `tcp/1` still carries any connection, and `cabuya connect` is still an `ssh` `ProxyCommand`.
