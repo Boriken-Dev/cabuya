@@ -110,6 +110,7 @@ pub fn Method::of_key(material: &KeyMaterial) -> Option<Method>
 
 pub enum Identity { WebCrypto(coqui_peer_webcrypto::Identity), Noise(coqui_peer_noise::Identity) }   // Clone, From both; Debug shows method and id; non_exhaustive
 pub fn Identity::generate(method: Method) -> Result<Identity, Error>
+pub fn Identity::from_secret(method: Method, secret: &[u8; 32]) -> Result<Identity, Error>   // Noise only: the secret is the X25519 private key, so one secret is one id; WebCrypto is Error::Identity; Rust only, the bindings have none; the secret must be random bytes, never a password
 pub fn Identity::read(path: &Path) -> Result<Option<Identity>, Error>      // the key's type is its method
 pub fn Identity::write_new(&self, path: &Path) -> Result<(), Error>       // never replaces; 0600 on Unix
 pub fn Identity::open_or_create(path: &Path, method: Method) -> Result<Identity, Error>   // a key of another method there is refused
@@ -124,6 +125,7 @@ pub enum Trust { Pinned(BTreeSet<PeerId>), Store(TrustStore), Asked(Arc<Asking>)
 pub type Asking = dyn Fn(&KeyMaterial, bool, Option<SocketAddr>) -> bool + Send + Sync;   // the proven key, whether this side answered, the connection's source; true admits
 pub enum Proof { WebCrypto(WebCrypto), Noise(Noise) }            // Clone, From both; impl coqui_peer::Method: Handshake = ProofHandshake, Output = Session, Error = ProofError
 pub fn Proof::builder(identity: Identity) -> ProofBuilder        // identity's method, neither role yet
+pub fn Proof::handed(identity: Identity, peer: PeerId) -> Result<Proof, Error>   // both roles admit exactly `peer`: two programs handed secrets (`Identity::from_secret`) and each other's id; another key is refused as Error::Proof; `peer` equal to the identity's own id is Error::Proof; session keys stay fresh per handshake
 impl ProofBuilder {                                              // Debug, not Clone; must_use
     pub fn responders(self, trust: Trust) -> ProofBuilder          // whom prove_out admits
     pub fn initiators(self, trust: Trust) -> ProofBuilder          // whom prove admits

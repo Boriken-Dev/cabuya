@@ -31,6 +31,10 @@ const NOISE_PART: usize = 65_518;
 const NOISE_KEY_CHANGE: usize = 19;
 /// How often a live session asks whether its peer is still allowed.
 const RECHECK: Duration = Duration::from_secs(1);
+/// RFC 8410's PKCS#8 header of an X25519 private key: a 48-byte document is this and the 32 bytes of the key.
+const PKCS8_X25519_PREFIX: [u8; 16] = [
+    0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x6e, 0x04, 0x22, 0x04, 0x20,
+];
 /// How every WebCrypto handshake message starts, which a Noise message of 32 bytes never does.
 const WEBCRYPTO_START: &[u8] = b"{\"profile\":\"dev.boriken.coqui.peer-webcrypto/";
 
@@ -159,6 +163,31 @@ impl Identity {
             Method::Noise => noise::Identity::generate()
                 .map(Self::Noise)
                 .map_err(identity_failed),
+        }
+    }
+
+    /// The key a 32-byte `secret` makes: the same secret is always the same key and peer id, so two programs handed the same
+    /// bytes agree on the id without a file. Noise only, where the secret is the X25519 private key. Treat `secret` as a key:
+    /// it must come from a generator, never from a password or a guessable value.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Identity`] for [`Method::WebCrypto`], whose P-256 keys are not made from bytes this way.
+    pub fn from_secret(method: Method, secret: &[u8; 32]) -> Result<Self, Error> {
+        match method {
+            Method::WebCrypto => Err(Error::Identity(
+                "a key made from a secret is only of the noise method".to_owned(),
+            )),
+            Method::Noise => {
+                // PKCS#8 of RFC 8410: the fixed header of an X25519 private key, then the key.
+                let mut der = [0u8; 48];
+                der[..16].copy_from_slice(&PKCS8_X25519_PREFIX);
+                der[16..].copy_from_slice(secret);
+                let made = noise::Identity::from_pkcs8_der(&der);
+                der.fill(0);
+                std::hint::black_box(&der);
+                made.map(Self::Noise).map_err(identity_failed)
+            }
         }
     }
 
@@ -477,6 +506,25 @@ impl Proof {
             inner,
             refusal: None,
         }
+    }
+
+    /// The proof of two programs that each hold a key handed to them at start and know the other's peer id: it admits `peer` and
+    /// nobody else, whether this side dials or answers. A peer holding any other key has another id and is refused, so the
+    /// handed secrets are the only thing that lets a link through; the session still has fresh keys from the handshake.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Proof`] when `peer` is `identity`'s own id (a link to oneself proves nothing), or the proof cannot be built.
+    pub fn handed(identity: Identity, peer: PeerId) -> Result<Self, Error> {
+        if identity.peer_id() == peer {
+            return Err(Error::Proof(
+                "a handed proof pins the other end's id, which is not this end's own".to_owned(),
+            ));
+        }
+        Self::builder(identity)
+            .responders(Trust::pinned([peer]))
+            .initiators(Trust::pinned([peer]))
+            .build()
     }
 
     /// Its method.
@@ -1505,5 +1553,149 @@ mod tests {
         ));
         let webcrypto = Proof::builder(Identity::generate(Method::WebCrypto).unwrap());
         assert!(webcrypto.max_message(4096).build().is_ok());
+    }
+}
+
+#[cfg(test)]
+mod handed_tests {
+    use std::sync::Mutex;
+    use std::sync::mpsc::{Receiver, Sender, channel as queue};
+    use std::thread;
+
+    use super::*;
+
+    struct Wire {
+        out: Sender<Vec<u8>>,
+        incoming: Mutex<Receiver<Vec<u8>>>,
+    }
+
+    impl Channel for Wire {
+        fn send(&self, message: &[u8]) -> Result<(), Failure> {
+            self.out
+                .send(message.to_vec())
+                .map_err(|_| Failure::PathLost)
+        }
+
+        fn receive(&self, timeout: Option<Duration>) -> Result<Option<Vec<u8>>, Failure> {
+            let incoming = self.incoming.lock().unwrap();
+            match incoming.recv_timeout(timeout.unwrap_or(Duration::from_secs(5))) {
+                Ok(message) => Ok(Some(message)),
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Ok(None),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(Failure::Timeout),
+            }
+        }
+
+        fn close(&self) {}
+    }
+
+    fn wires() -> (Wire, Wire) {
+        let (a_out, b_in) = queue();
+        let (b_out, a_in) = queue();
+        let wire = |out, incoming| Wire {
+            out,
+            incoming: Mutex::new(incoming),
+        };
+        (wire(a_out, a_in), wire(b_out, b_in))
+    }
+
+    const LIMIT: Duration = Duration::from_secs(2);
+
+    fn handed(secret: u8) -> Identity {
+        Identity::from_secret(Method::Noise, &[secret; 32]).unwrap()
+    }
+
+    /// A dialer holding `dialer` that expects `expects_answerer`'s id, against an answerer holding `answerer` that expects
+    /// `expects_dialer`'s id.
+    fn run(
+        dialer: &Identity,
+        expects_answerer: &Identity,
+        answerer: &Identity,
+        expects_dialer: &Identity,
+    ) -> (
+        Result<Established<Session>, Error>,
+        Result<Established<Session>, Error>,
+    ) {
+        let dialing = Proof::handed(dialer.clone(), expects_answerer.peer_id()).unwrap();
+        let answering = Proof::handed(answerer.clone(), expects_dialer.peer_id()).unwrap();
+        let (ours, theirs) = wires();
+        thread::scope(|scope| {
+            let answer = scope.spawn(move || {
+                let answered = prove(&answering, &theirs, LIMIT, 1 << 20);
+                drop(theirs);
+                answered
+            });
+            let dialed = prove_out(&dialing, &ours, LIMIT, 1 << 20);
+            drop(ours);
+            (dialed, answer.join().unwrap())
+        })
+    }
+
+    #[test]
+    fn a_secret_makes_the_same_identity_every_time() {
+        assert_eq!(handed(1).peer_id(), handed(1).peer_id());
+        assert_ne!(handed(1).peer_id(), handed(2).peer_id());
+        assert_eq!(handed(1).method(), Method::Noise);
+        assert_eq!(handed(1).key_material(), handed(1).key_material());
+    }
+
+    #[test]
+    fn a_secret_makes_only_a_noise_identity() {
+        let refused = Identity::from_secret(Method::WebCrypto, &[1; 32]);
+        assert!(matches!(refused, Err(Error::Identity(_))), "{refused:?}");
+    }
+
+    #[test]
+    fn an_identity_made_from_a_secret_never_shows_it() {
+        let secret = [0xAB; 32];
+        let identity = Identity::from_secret(Method::Noise, &secret).unwrap();
+        let shown = format!("{identity:?} {:#?}", identity.key_material());
+        for needle in ["abab", "ABAB", "171, 171"] {
+            assert!(!shown.contains(needle), "{shown}");
+        }
+        let proof = Proof::handed(identity, handed(2).peer_id()).unwrap();
+        assert!(!format!("{proof:?}").to_lowercase().contains("abab"));
+    }
+
+    #[test]
+    fn two_ends_handed_each_others_ids_prove_and_seal_both_ways() {
+        let (dialer, answerer) = (handed(1), handed(2));
+        let (dialed, answered) = run(&dialer, &answerer, &answerer, &dialer);
+        let (dialed, answered) = (dialed.unwrap(), answered.unwrap());
+        assert_eq!(dialed.peer, answerer.peer_id());
+        assert_eq!(answered.peer, dialer.peer_id());
+        let (mut dialing_sealer, mut dialing_opener) = dialed.session.split();
+        let (mut answering_sealer, mut answering_opener) = answered.session.split();
+        let record = dialing_sealer.seal(b"to the answerer").unwrap();
+        assert_eq!(
+            answering_opener.open(&record).unwrap().unwrap(),
+            b"to the answerer"
+        );
+        let record = answering_sealer.seal(b"to the dialer").unwrap();
+        assert_eq!(
+            dialing_opener.open(&record).unwrap().unwrap(),
+            b"to the dialer"
+        );
+    }
+
+    #[test]
+    fn an_answerer_refuses_a_dialer_whose_secret_differs() {
+        let (dialer, answerer, wrong) = (handed(1), handed(2), handed(3));
+        let (_, answered) = run(&wrong, &answerer, &answerer, &dialer);
+        assert!(matches!(answered, Err(Error::Proof(_))), "{answered:?}");
+    }
+
+    #[test]
+    fn a_dialer_refuses_an_answerer_whose_secret_differs() {
+        let (dialer, answerer, wrong) = (handed(1), handed(2), handed(3));
+        let (dialed, _) = run(&dialer, &answerer, &wrong, &dialer);
+        assert!(matches!(dialed, Err(Error::Proof(_))), "{dialed:?}");
+    }
+
+    #[test]
+    fn a_proof_pinned_to_its_own_id_is_refused() {
+        let identity = handed(1);
+        let own = identity.peer_id();
+        let refused = Proof::handed(identity, own);
+        assert!(matches!(refused, Err(Error::Proof(_))), "{refused:?}");
     }
 }
