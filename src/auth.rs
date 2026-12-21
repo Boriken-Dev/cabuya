@@ -166,9 +166,10 @@ impl Identity {
         }
     }
 
-    /// The key a 32-byte `secret` makes: the same secret is always the same key and peer id, so two programs handed the same
-    /// bytes agree on the id without a file. Noise only, where the secret is the X25519 private key. Treat `secret` as a key:
-    /// it must come from a generator, never from a password or a guessable value.
+    /// The key a 32-byte `secret` makes: the same secret is always the same key and peer id, so a controller that holds
+    /// another program's secret knows that program's id without a file. Each end of a link has its own secret
+    /// ([`Proof::handed`] refuses a peer with its own id). Noise only, where the secret is the X25519 private key. Treat
+    /// `secret` as a key: it must come from a generator, never from a password or a guessable value.
     ///
     /// # Errors
     ///
@@ -184,6 +185,7 @@ impl Identity {
                 der[..16].copy_from_slice(&PKCS8_X25519_PREFIX);
                 der[16..].copy_from_slice(secret);
                 let made = noise::Identity::from_pkcs8_der(&der);
+                // Clears this copy only: the caller's secret and the Noise library's own copy are theirs to drop.
                 der.fill(0);
                 std::hint::black_box(&der);
                 made.map(Self::Noise).map_err(identity_failed)
