@@ -18,6 +18,7 @@ a stream carries the application's own messages. See the [documentation](https:/
   and an optional heartbeat. The same wire in Rust, Dart and JavaScript, on one set of vectors.
 - **Serving** (`link`, `peers`): who may open what. A proof admits a peer and grants nothing; each open is decided against the
   peer's record, and each running stream again, so a grant taken away ends its stream. A store that cannot be read refuses.
+- **Joining** (`link`): a gateway that holds two links joins a stream of one to a stream of the other with `join`, which only moves the bytes: message by message, both ways, with half-close and every end passed across.
 - **Proof and pairing** (`auth`, `pairing`, feature `sealed`): Noise or WebCrypto identities, a sealed channel, and PIN
   pairing over any channel.
 - **Forwarding** (`forward`, feature `forward`): one TCP connection per stream, in either direction, each target its own grant, or a rule (name, `*.suffix`, address or network, port range) the operator writes.
@@ -90,7 +91,7 @@ cabuya pair --join HOST:7711 --name box --pin PIN   # on this one
 | Module | Purpose |
 | --- | --- |
 | `mux` | named streams inside one link: frames, limits, flow control, ends |
-| `link` | serving a link under grants, with a capability document and admission |
+| `link` | serving a link under grants, with a capability document and admission, and joining a stream of one link to a stream of another |
 | `peers` | a peer's claims and grants, behind a store trait, and audit events |
 | `auth` (`sealed`) | identities, proof by Noise or WebCrypto, and the sealed channel |
 | `pairing` (`sealed`) | PIN pairing over any channel |

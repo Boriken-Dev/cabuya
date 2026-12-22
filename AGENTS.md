@@ -35,7 +35,7 @@ pub fn Mux::accept(&self, timeout: Option<Duration>) -> Result<Option<Incoming<'
 pub fn Mux::link_state(&self) -> LinkState
 impl Channel for Stream<'_, C>   // send, receive, close; closes on drop
 pub enum StreamLife { Open, Draining, Gone }   // Draining: the peer closed in order, what it sent can still be read
-pub trait LinkStream: Channel { fn life(&self) -> StreamLife; fn finish(&self) -> Result<(), Failure>; fn finished_by_peer(&self) -> bool /* default false */; fn grant(&self, bytes: u32) -> Result<u32, Failure> /* default Err(Unsupported) */; fn close_with(&self, reason: CloseReason, text: &str); }   // what a service is given; implemented by Stream
+pub trait LinkStream: Channel { fn life(&self) -> StreamLife; fn finish(&self) -> Result<(), Failure>; fn finished_by_peer(&self) -> bool /* default false */; fn grant(&self, bytes: u32) -> Result<u32, Failure> /* default Err(Unsupported) */; fn close_with(&self, reason: CloseReason, text: &str); fn end(&self) -> Option<StreamEnd> /* default None */; fn closed_here(&self) -> Option<(CloseReason, String)> /* default None: what this side closed it with */; fn send_within(&self, message: &[u8], wait: Duration) -> Result<(), Failure> /* default send */; }   // what a service is given; implemented by Stream
 pub fn Stream::try_send(&self, message: &[u8]) -> Result<(), Failure>    // NoProgress at once when full, uncharged
 pub fn Stream::finish(&self) -> Result<(), Failure>                      // sends nothing more, goes on reading; the peer's receive answers None
 pub fn Stream::close_with(&self, reason: CloseReason, text: &str)        // refused, superseded or revoked, saying why
@@ -78,9 +78,37 @@ pub fn serve<C: Channel>(channel: &C, side: Side, options: Options, first: Optio
 pub struct Capabilities { pub instance: String, pub offers: Vec<String>, pub window: Option<u32>, pub max_frame: Option<usize> }  // non_exhaustive; window and max_frame are the other side's `Limits`, None from an older peer: a host reports a difference in `window`
 pub fn capabilities<C: Channel>(mux: &Mux<'_, C>, wait: Duration) -> Result<Capabilities, Failure>
 pub struct Prefilled<'a, C>;  // impl Channel; Prefilled::new(channel, first)
+pub struct JoinOptions { pub poll: Duration, pub counts: Option<Arc<JoinCounts>>, pub idle: Option<Duration>, pub lasts: Option<Duration> }  // non_exhaustive, Default: poll 50 ms, the rest off
+pub struct JoinCounts;   // Default; a_to_b() and b_to_a(): bytes delivered so far, readable from any thread while the join runs
+pub struct Joined { pub a_to_b: u64, pub b_to_a: u64, pub end: JoinEnd }   // non_exhaustive
+pub enum JoinEnd { Finished, A(StreamEnd), B(StreamEnd), Idle, Expired }   // non_exhaustive
+pub fn join(a: &dyn LinkStream, b: &dyn LinkStream) -> Joined
+pub fn join_with(a: &dyn LinkStream, b: &dyn LinkStream, options: &JoinOptions) -> Joined
 ```
 
 `serve` runs one handler thread per stream, so a slow service holds up nothing, up to `Limits::max_streams`. Every open is decided against `PeerStore::get`, and every running stream again each `recheck`. A store error refuses, so nothing fails open. A taken-away grant closes the stream with `CloseReason::Revoked`, whose reason reaches the peer first. Call it after the proof, and close `channel` yourself afterwards.
+
+`join` is for a host that holds two links (a gateway): it moves what one stream's peer sends to the other's, message by message and both ways, on the calling thread and one scoped thread, and returns when both directions have stopped, with both streams closed.
+
+- A message is never split, joined, dropped or repeated, and at most one per direction is held outside the streams' windows, so a reader that stops reading stops the far writer. Idle, it blocks in `receive`, waking each `poll` to look at the other side.
+- A peer's `finish` is passed on once what it sent has been delivered, and the other direction goes on; `Finished` is both. A close in order without `finish` is an end, passed on as `CloseReason::Done` after what was sent, so it never reads as a finish.
+- Any other end closes the other stream with the same reason and text, and drops what was received and not yet delivered. A lost link closes it `Broken`, with the failure as text. A message the other link cannot carry (over its `max_message`) ends both as `Broken`, named as the stream that could not take it.
+- `close_with` on either stream, from any thread, ends the join within `poll`, even while a send waits for credit, and closes the other stream with the same reason; `JoinEnd` then reads as the peer of the closed stream would read it (`Done` as `PeerClosed`).
+- `idle` (no message received or delivered; a heartbeat or another stream's frame is not one) and `lasts` (a total from the start) close both with `CloseReason::Revoked` and a text that says which; `JoinEnd::Idle` or `Expired`. No new wire reason. Both off by default.
+- When several things have happened by the time it looks, one is named: an end other than an orderly close (the first stream before the second), then `Finished`, then a limit, then an orderly close (first before second).
+- It judges nothing and reads nothing: who may be joined to whom is the host's, and nothing is logged. `LinkStream` is `Send + Sync`, so a `&dyn LinkStream` goes to the second thread as it is. A panic in a stream's own methods stops the other direction, closes both `Broken` and goes on. Rust only: Dart and JavaScript have no `join`.
+- The host in the middle sees every byte unless the two ends prove each other and encrypt end to end over the joined streams. The protocol name a peer asks for is an address, never a permission: decide it before opening the other stream.
+
+```rust
+// A gateway: accept a stream, decide, open the other link's stream, join.
+let incoming = near.accept(wait)?.ok_or(Failure::Cancelled)?;
+let Some(route) = routes.get(&incoming.protocol).filter(|_| may(&peer, &incoming.protocol)) else {
+    incoming.stream.close_with(CloseReason::Refused, "not routed");
+    return Ok(());
+};
+let onward = far.open_with(route, &incoming.metadata)?;
+let joined = join(&incoming.stream, &onward);   // blocks until both directions end
+```
 
 ## `cabuya::peers`
 
