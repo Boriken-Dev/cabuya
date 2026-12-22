@@ -902,6 +902,23 @@ fn threads() -> Option<usize> {
 }
 
 #[test]
+fn a_limit_past_any_clock_is_no_limit() {
+    let _deadline = common::within(60);
+    streams(
+        small(),
+        small(),
+        |stream| stream.finish().unwrap(),
+        |a, b| {
+            let mut options = quick();
+            options.lasts = Some(Duration::MAX);
+            options.idle = Some(Duration::MAX);
+            assert_eq!(join_with(a, b, &options).end, JoinEnd::Finished);
+        },
+        |stream| stream.finish().unwrap(),
+    );
+}
+
+#[test]
 fn many_short_joins_leave_no_thread_behind() {
     let _deadline = common::within(120);
     // Held for writing, so no other test is running and only the test threads waiting are left.

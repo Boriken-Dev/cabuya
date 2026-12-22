@@ -128,7 +128,8 @@ pub fn join_with(a: &dyn LinkStream, b: &dyn LinkStream, options: &JoinOptions) 
         b,
         poll: options.poll.max(Duration::from_millis(1)),
         idle: options.idle,
-        deadline: options.lasts.map(|lasts| began + lasts),
+        // A time past what the clock can hold is never reached.
+        deadline: options.lasts.and_then(|lasts| began.checked_add(lasts)),
         last: Mutex::new(began),
         abort: AtomicBool::new(false),
         limit: Mutex::new(None),
