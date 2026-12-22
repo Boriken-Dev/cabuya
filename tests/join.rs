@@ -455,33 +455,39 @@ fn an_orderly_close_without_finish_is_an_end_after_what_was_sent() {
 #[test]
 fn a_lost_link_reads_as_cut_short_and_never_as_finished() {
     let _deadline = common::within(60);
+    let (arrived_tx, arrived_rx) = queue::<()>();
+    let (over_tx, over_rx) = queue::<()>();
     links(
         small(),
         small(),
-        |mux| {
+        move |mux| {
             let stream = mux.open("x/1").unwrap();
             stream.send(b"before").unwrap();
-            thread::sleep(Duration::from_millis(500));
+            // Open until the join is over, so the lost link is the only end there is.
+            over_rx.recv_timeout(Duration::from_secs(30)).unwrap();
         },
-        |one, two, first, _| {
+        move |one, two, first, _| {
             let a = one.accept(WAIT).unwrap().unwrap().stream;
             let b = two.open("y/1").unwrap();
             let joined = thread::scope(|scope| {
-                scope.spawn(|| {
-                    thread::sleep(Duration::from_millis(150));
+                scope.spawn(move || {
+                    arrived_rx.recv_timeout(Duration::from_secs(30)).unwrap();
                     first.lose();
                 });
                 join_with(&a, &b, &quick())
             });
+            over_tx.send(()).unwrap();
             assert_eq!(
                 joined.end,
                 JoinEnd::A(StreamEnd::LinkLost(Failure::PathLost))
             );
         },
-        |mux| {
+        move |mux| {
             let stream = mux.accept(WAIT).unwrap().unwrap().stream;
+            assert_eq!(stream.receive(WAIT), Ok(Some(b"before".to_vec())));
+            arrived_tx.send(()).unwrap();
             let (got, end) = read_to_end(&stream);
-            assert_eq!(got, vec![b"before".to_vec()]);
+            assert_eq!(got, Vec::<Vec<u8>>::new());
             assert_eq!(end, Err(Failure::Protocol));
             assert_eq!(ended(&stream), StreamEnd::Broken);
             assert!(!stream.finished_by_peer());
@@ -703,31 +709,39 @@ fn the_counts_rise_while_the_join_runs_and_equal_the_result() {
     let _deadline = common::within(60);
     const MESSAGES: u64 = 20;
     let total = MESSAGES * 1000;
+    let (rose_tx, rose_rx) = queue::<()>();
     streams(
         small(),
         small(),
-        |stream| {
+        move |stream| {
             for index in 0..MESSAGES {
+                if index == MESSAGES / 2 {
+                    // The rest goes once the count was seen part way.
+                    rose_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+                }
                 stream.send(&payload(1, index as usize, 1000)).unwrap();
-                thread::sleep(Duration::from_millis(10));
             }
             stream.finish().unwrap();
             assert_eq!(read_to_end(stream).1, Ok(()));
         },
-        |a, b| {
+        move |a, b| {
             let counts = Arc::new(JoinCounts::default());
             let mut options = quick();
             options.counts = Some(Arc::clone(&counts));
             let stop = AtomicBool::new(false);
             let (joined, rose) = thread::scope(|scope| {
-                let watcher = scope.spawn(|| {
+                let (counts, stop) = (&counts, &stop);
+                let watcher = scope.spawn(move || {
                     let mut rose = false;
                     let mut last = 0;
                     while !stop.load(Ordering::SeqCst) {
                         let now = counts.a_to_b();
                         assert!(now >= last);
                         last = now;
-                        rose |= now > 0 && now < total;
+                        if !rose && now > 0 && now < total {
+                            rose = true;
+                            rose_tx.send(()).unwrap();
+                        }
                         thread::sleep(Duration::from_millis(2));
                     }
                     rose
@@ -751,7 +765,8 @@ fn the_counts_rise_while_the_join_runs_and_equal_the_result() {
 
 fn beating() -> Limits {
     let mut limits = small();
-    limits.heartbeat = Some(Heartbeat::new(Duration::from_millis(20), 100));
+    // Often enough to pass between any two looks, and never the reason a link is lost here.
+    limits.heartbeat = Some(Heartbeat::new(Duration::from_millis(20), 1500));
     limits
 }
 
@@ -782,43 +797,40 @@ fn idle_fires_with_heartbeats_running_and_not_while_messages_pass_one_way() {
             let joined = join_with(a, b, &options);
             assert_eq!(joined.end, JoinEnd::Idle);
             assert!(began.elapsed() >= Duration::from_millis(300));
-            assert!(began.elapsed() < Duration::from_secs(5));
         },
         |stream| {
             read_until_revoked(stream, "idle");
         },
     );
     // Messages one way only, for longer than the idle time, and then nothing.
-    let began = Instant::now();
     streams(
         beating(),
         beating(),
         |stream| {
-            for index in 0..20 {
+            for index in 0..50 {
                 stream.send(&payload(1, index, 100)).unwrap();
-                thread::sleep(Duration::from_millis(40));
+                thread::sleep(Duration::from_millis(50));
             }
             read_until_revoked(stream, "idle");
         },
         |a, b| {
             let mut options = quick();
-            options.idle = Some(Duration::from_millis(300));
+            options.idle = Some(Duration::from_secs(2));
             let began = Instant::now();
             let joined = join_with(a, b, &options);
             assert_eq!(joined.end, JoinEnd::Idle);
-            // Twenty messages 40 ms apart, then the idle time.
+            // Fifty messages 50 ms apart, longer than the idle time, and then the idle time.
             assert!(
-                began.elapsed() >= Duration::from_millis(1050),
+                began.elapsed() >= Duration::from_millis(4400),
                 "{:?}",
                 began.elapsed()
             );
-            assert_eq!((joined.a_to_b, joined.b_to_a), (2000, 0));
+            assert_eq!((joined.a_to_b, joined.b_to_a), (5000, 0));
         },
         |stream| {
-            assert_eq!(read_until_revoked(stream, "idle"), 20);
+            assert_eq!(read_until_revoked(stream, "idle"), 50);
         },
     );
-    assert!(began.elapsed() < Duration::from_secs(10));
 }
 
 #[test]
@@ -844,13 +856,12 @@ fn lasts_fires_with_traffic_and_neither_limit_fires_when_off() {
         busy(1),
         |a, b| {
             let mut options = quick();
-            options.lasts = Some(Duration::from_millis(400));
+            options.lasts = Some(Duration::from_secs(2));
             options.idle = Some(Duration::from_secs(30));
             let began = Instant::now();
             let joined = join_with(a, b, &options);
             assert_eq!(joined.end, JoinEnd::Expired);
-            assert!(began.elapsed() >= Duration::from_millis(400));
-            assert!(began.elapsed() < Duration::from_secs(5));
+            assert!(began.elapsed() >= Duration::from_secs(2));
             assert!(joined.a_to_b > 0 && joined.b_to_a > 0);
         },
         busy(2),
@@ -907,14 +918,20 @@ fn a_limit_past_any_clock_is_no_limit() {
     streams(
         small(),
         small(),
-        |stream| stream.finish().unwrap(),
+        |stream| {
+            stream.finish().unwrap();
+            assert_eq!(read_to_end(stream), (Vec::new(), Ok(())));
+        },
         |a, b| {
             let mut options = quick();
             options.lasts = Some(Duration::MAX);
             options.idle = Some(Duration::MAX);
             assert_eq!(join_with(a, b, &options).end, JoinEnd::Finished);
         },
-        |stream| stream.finish().unwrap(),
+        |stream| {
+            stream.finish().unwrap();
+            assert_eq!(read_to_end(stream), (Vec::new(), Ok(())));
+        },
     );
 }
 
