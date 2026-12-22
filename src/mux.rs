@@ -674,6 +674,7 @@ impl<'c, C: Channel> Mux<'c, C> {
             channel: self.channel,
             shared: Arc::clone(&self.shared),
             closed: AtomicBool::new(false),
+            closed_with: Mutex::new(None),
         }
     }
 }
@@ -1053,6 +1054,8 @@ pub struct Stream<'c, C: Channel> {
     channel: &'c C,
     shared: Arc<Shared>,
     closed: AtomicBool,
+    /// What this side closed it with, kept after the stream has left the table.
+    closed_with: Mutex<Option<(CloseReason, String)>>,
 }
 
 impl<C: Channel> core::fmt::Debug for Stream<'_, C> {
@@ -1101,6 +1104,28 @@ pub trait LinkStream: Channel {
 
     /// See [`Stream::close_with`].
     fn close_with(&self, reason: CloseReason, text: &str);
+
+    /// See [`Stream::end`]. A carrier that cannot say answers `None`, which is what this says unless it is overridden.
+    fn end(&self) -> Option<StreamEnd> {
+        None
+    }
+
+    /// What this side closed the stream with, once it has: the reason and the text as the peer reads them. A carrier that does not
+    /// keep it answers `None`, which is what this says unless it is overridden.
+    fn closed_here(&self) -> Option<(CloseReason, String)> {
+        None
+    }
+
+    /// As [`Channel::send`], waiting at most `wait` for room: [`Failure::NoProgress`] means the message was not taken and may be
+    /// sent again. A carrier with no shorter wait than its own answers as `send` does, which is what this says unless it is
+    /// overridden.
+    ///
+    /// # Errors
+    ///
+    /// As [`Channel::send`].
+    fn send_within(&self, message: &[u8], _wait: Duration) -> Result<(), Failure> {
+        self.send(message)
+    }
 }
 
 impl<C: Channel> LinkStream for Stream<'_, C> {
@@ -1133,6 +1158,21 @@ impl<C: Channel> LinkStream for Stream<'_, C> {
 
     fn close_with(&self, reason: CloseReason, text: &str) {
         Stream::close_with(self, reason, text);
+    }
+
+    fn end(&self) -> Option<StreamEnd> {
+        Stream::end(self)
+    }
+
+    fn closed_here(&self) -> Option<(CloseReason, String)> {
+        self.closed_with
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn send_within(&self, message: &[u8], wait: Duration) -> Result<(), Failure> {
+        self.send_by(message, Some(Instant::now() + wait))
     }
 }
 
@@ -1238,6 +1278,11 @@ impl<C: Channel> Stream<'_, C> {
         while !text.is_char_boundary(end) {
             end -= 1;
         }
+        // Before the stream leaves the table, so whoever sees it gone finds why.
+        *self
+            .closed_with
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some((reason, text[..end].to_owned()));
         let tell_peer = {
             let mut state = self.shared.lock();
             let told = state
