@@ -15,6 +15,10 @@ use serde_json::{Value, json};
 use crate::mux::{CloseReason, Incoming, Limits, LinkStream, Mux, Side, Stream};
 use crate::peers::{Event, Events, PeerRecord, PeerStore};
 
+mod joined;
+
+pub use joined::{JoinCounts, JoinEnd, JoinOptions, Joined, join, join_with};
+
 /// The stream that says what a link offers. Any admitted peer may open it, and it answers with what that peer may open.
 pub const LINK_PROTOCOL: &str = "link/1";
 /// How long a capability document may be.
