@@ -13,6 +13,7 @@ use std::time::Duration;
 use coqui_transport::frame::LengthPrefix;
 use coqui_transport::{Channel, Failure, StreamChannel, StreamChannelBuilder, memory};
 use coqui_transport_previous as previous;
+use previous::Channel as _;
 
 const WAIT: Option<Duration> = Some(Duration::from_secs(20));
 
@@ -384,4 +385,79 @@ fn endpoints_of_different_methods_do_not_prove_in_either_direction() {
             assert!(answered.join().unwrap(), "and never negotiated");
         });
     }
+}
+
+/// Each side's messages, by number: sizes around and past a window of 8 bytes, so a message often begins on credit of one byte.
+fn flow_message(at: usize) -> Vec<u8> {
+    vec![u8::try_from(at % 251).unwrap(); [1, 3, 8, 5, 20, 2][at % 6]]
+}
+
+/// Over one stream, sends `count` messages on a thread of its own while reading the peer's `count`, then reads the peer's finish.
+/// A send waiting out `send_wait` would be a stall, since each side gives credit back by its own rule.
+macro_rules! talk {
+    ($stream:expr, $count:expr) => {{
+        let stream = $stream;
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                for at in 0..$count {
+                    stream.send(&flow_message(at)).unwrap();
+                }
+                stream.finish().unwrap();
+            });
+            for at in 0..$count {
+                assert_eq!(stream.receive(WAIT).unwrap().unwrap(), flow_message(at));
+            }
+            assert_eq!(stream.receive(WAIT), Ok(None));
+        });
+    }};
+}
+
+/// Flow control between this crate's mux, which gives credit back by half windows and when its reader goes quiet, and
+/// agentic-peer's, which gives it back for each message read, over a window smaller than most messages: both send and read at once.
+fn flow_both_ways(this_crate_dials: bool) {
+    const COUNT: usize = 600;
+    let (near, far) = channels();
+    let ours_on = if this_crate_dials { &near } else { &far };
+    let theirs_on = if this_crate_dials { &far } else { &near };
+    let (ours, theirs) = (Current(ours_on), Previous(theirs_on));
+    let mut our_limits = cabuya::mux::Limits::default();
+    our_limits.window = 8;
+    our_limits.max_frame = 16;
+    our_limits.send_wait = Duration::from_secs(10);
+    let mut their_limits = agentic_peer::mux::Limits::default();
+    their_limits.window = 8;
+    their_limits.max_frame = 16;
+    their_limits.send_wait = Duration::from_secs(10);
+    let (our_side, their_side) = if this_crate_dials {
+        (cabuya::mux::Side::Dialed, agentic_peer::mux::Side::Answered)
+    } else {
+        (cabuya::mux::Side::Answered, agentic_peer::mux::Side::Dialed)
+    };
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            agentic_peer::mux::Mux::run(&theirs, their_side, their_limits, None, |mux| {
+                let stream = if this_crate_dials {
+                    mux.accept(WAIT).unwrap().unwrap().stream
+                } else {
+                    mux.open("flow/1").unwrap()
+                };
+                talk!(&stream, COUNT);
+            });
+        });
+        cabuya::mux::Mux::run(&ours, our_side, our_limits, None, |mux| {
+            let stream = if this_crate_dials {
+                mux.open("flow/1").unwrap()
+            } else {
+                mux.accept(WAIT).unwrap().unwrap().stream
+            };
+            talk!(&stream, COUNT);
+        });
+    });
+}
+
+#[test]
+fn credit_by_half_windows_meets_credit_for_each_message_both_ways_round() {
+    let _deadline = common::within(90);
+    flow_both_ways(true);
+    flow_both_ways(false);
 }

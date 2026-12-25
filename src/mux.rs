@@ -385,6 +385,9 @@ struct StreamState {
     held: usize,
     /// What this side has read and not yet given back as credit.
     unreturned: u32,
+    /// When a reader first found nothing to read while credit was owed; a message read clears it. Kept here rather than in one
+    /// `receive`, so a reader polling with short timeouts still gives the credit back once the stream has been quiet long enough.
+    quiet_since: Option<Instant>,
     /// What this side may still send.
     credit: i64,
     /// The peer will send nothing more, and may still read.
@@ -403,6 +406,7 @@ impl StreamState {
             partial: Vec::new(),
             held: 0,
             unreturned: 0,
+            quiet_since: None,
             credit: i64::from(window),
             peer_finished: false,
             finished: false,
@@ -419,6 +423,7 @@ impl StreamState {
     /// credit is also given back when a reader waits on an idle stream: see `CREDIT_GRACE`.
     fn read(&mut self, bytes: usize) -> Option<u32> {
         let bytes = u32::try_from(bytes).unwrap_or(u32::MAX);
+        self.quiet_since = None;
         self.unreturned = self.unreturned.saturating_add(bytes);
         (self.unreturned >= (self.window / 2).max(1)).then(|| core::mem::take(&mut self.unreturned))
     }
@@ -1580,8 +1585,6 @@ impl<C: Channel> Channel for Stream<'_, C> {
 
     fn receive(&self, timeout: Option<Duration>) -> Result<Option<Vec<u8>>, Failure> {
         let until = timeout.map(|limit| Instant::now() + limit);
-        // When credit still owed goes back if nothing arrives: see `CREDIT_GRACE`.
-        let mut grace: Option<Instant> = None;
         let mut state = self.shared.lock();
         loop {
             let entry = state.streams.get_mut(&self.id).ok_or(Failure::Protocol)?;
@@ -1611,10 +1614,12 @@ impl<C: Channel> Channel for Stream<'_, C> {
                 state = wait(&self.shared.changed, state, until).ok_or(Failure::Timeout)?;
                 continue;
             }
+            // Credit still owed goes back once the stream has been quiet for `CREDIT_GRACE`.
             let now = Instant::now();
-            let due = *grace.get_or_insert(now + CREDIT_GRACE);
+            let due = *entry.quiet_since.get_or_insert(now) + CREDIT_GRACE;
             if now >= due {
                 let bytes = core::mem::take(&mut entry.unreturned);
+                entry.quiet_since = None;
                 drop(state);
                 let _ = control(
                     self.hold.channel(),
@@ -2549,6 +2554,55 @@ mod tests {
         // way round, a sender with more credit than its receiver's window breaks the stream, as it always has.)
         one_way_each(small, large, [300, 0], 512);
         one_way_each(large, small, [0, 300], 512);
+    }
+
+    #[test]
+    fn a_reader_that_polls_without_waiting_still_gives_credit_back_to_a_smaller_window() {
+        let small = Limits {
+            window: 1024,
+            ..Limits::default()
+        };
+        let large = Limits {
+            window: 64 * 1024,
+            ..Limits::default()
+        };
+        let count = 50;
+        both_with(
+            small,
+            large,
+            |mux| {
+                let stream = mux.open("poll").unwrap();
+                for at in 0..count {
+                    stream
+                        .send_timeout(&[at; 512], Some(Duration::from_secs(5)))
+                        .unwrap();
+                }
+                stream.finish().unwrap();
+                assert_eq!(stream.receive(WAIT), Ok(None));
+            },
+            |mux| {
+                let incoming = accepted(mux);
+                // No call waits at all (a timer's wait can overshoot the grace on its own), so only a quiet time counted across
+                // calls gives the credit back.
+                let poll = Some(Duration::ZERO);
+                let until = Instant::now() + Duration::from_secs(10);
+                let mut read = 0;
+                loop {
+                    assert!(Instant::now() < until, "stalled after {read} messages");
+                    match incoming.stream.receive(poll) {
+                        Ok(Some(message)) => {
+                            assert_eq!(message, [read; 512]);
+                            read += 1;
+                        }
+                        Ok(None) => break,
+                        Err(Failure::Timeout) => thread::sleep(CREDIT_GRACE / 8),
+                        Err(other) => panic!("{other:?}"),
+                    }
+                }
+                assert_eq!(read, count);
+                incoming.stream.finish().unwrap();
+            },
+        );
     }
 
     /// The peer of a mux as it was built with credit given back for each message read: it reads at once, gives back what it read,
