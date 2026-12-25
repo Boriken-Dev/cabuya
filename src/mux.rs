@@ -1506,7 +1506,7 @@ impl<C: Channel> Stream<'_, C> {
             // Only the first part can be taken back. Once a message has begun, the link has to take the rest or be lost.
             let sent = match (first, patient) {
                 (true, false) => channel.send(&frame),
-                (true, true) => offer(channel, &frame, until),
+                (true, true) => self.offer(&frame, until),
                 (false, _) => send_within(channel, &frame, PART_WAIT),
             };
             if let Err(failure) = sent {
@@ -1525,6 +1525,36 @@ impl<C: Channel> Stream<'_, C> {
         }
         Ok(())
     }
+
+    /// Sends a message's first frame with the channel's own wait for room, and offers it again until `until`:
+    /// [`Failure::Timeout`] past it, the frame not sent. The stream's end or the mux's ends the wait too.
+    fn offer(&self, frame: &[u8], until: Wait) -> Result<(), Failure> {
+        let channel = self.hold.channel();
+        loop {
+            let left = match until {
+                Wait::Now => Duration::ZERO,
+                Wait::Until(until) => until.saturating_duration_since(Instant::now()),
+                Wait::Ever => POLL,
+            };
+            match channel.send_timeout(frame, Some(left.min(POLL))) {
+                Err(Failure::NoProgress | Failure::Timeout) if !left.is_zero() => {}
+                Err(Failure::NoProgress) => return Err(Failure::Timeout),
+                other => return other,
+            }
+            {
+                let state = self.shared.lock();
+                let entry = state.streams.get(&self.id).ok_or(Failure::Protocol)?;
+                if let Some(end) = &entry.ended {
+                    return Err(end.failure().unwrap_or(Failure::PathLost));
+                }
+                if self.shared.stop.load(Ordering::SeqCst) {
+                    return Err(Failure::Timeout);
+                }
+            }
+            // A channel without a wait of its own answers at once; this is its wait.
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
 }
 
 /// How long a send waits for credit.
@@ -1542,28 +1572,6 @@ fn part_frame(kind: u8, stream: u32, part: &[u8]) -> Vec<u8> {
     frame.extend_from_slice(&stream.to_le_bytes());
     frame.extend_from_slice(part);
     frame
-}
-
-/// Sends `frame` with the channel's own wait for room, and offers it again while the channel answers that it has none, until
-/// `until`: [`Failure::Timeout`] past it, the frame not sent.
-fn offer<C: Channel>(channel: &C, frame: &[u8], until: Wait) -> Result<(), Failure> {
-    loop {
-        let left = match until {
-            Wait::Now => Some(Duration::ZERO),
-            Wait::Until(until) => Some(until.saturating_duration_since(Instant::now())),
-            Wait::Ever => None,
-        };
-        match channel.send_timeout(frame, left) {
-            Err(Failure::NoProgress | Failure::Timeout)
-                if left.is_none_or(|left| !left.is_zero()) =>
-            {
-                // A channel without a wait of its own answers at once; this is its wait.
-                thread::sleep(Duration::from_millis(1));
-            }
-            Err(Failure::NoProgress) => return Err(Failure::Timeout),
-            other => return other,
-        }
-    }
 }
 
 impl<C: Channel> Channel for Stream<'_, C> {
@@ -2402,6 +2410,41 @@ mod tests {
                 thread::sleep(Duration::from_millis(50));
             });
         });
+    }
+
+    #[test]
+    fn a_send_without_a_limit_on_a_full_link_ends_when_its_stream_or_its_mux_does() {
+        for close_stream in [true, false] {
+            let (a, _b) = wires();
+            thread::scope(|scope| {
+                let (sending, stream) =
+                    Mux::run(&a, Side::Dialed, Limits::default(), None, |mux| {
+                        let stream = Arc::new(mux.open("x").unwrap());
+                        a.full.store(true, Ordering::SeqCst);
+                        let sender = Arc::clone(&stream);
+                        let sending = scope.spawn(move || sender.send_timeout(b"never", None));
+                        thread::sleep(Duration::from_millis(50));
+                        if close_stream {
+                            // Room for the close alone would do; the link is full, so do not wait for it here.
+                            let closer = Arc::clone(&stream);
+                            scope.spawn(move || closer.close());
+                        }
+                        (sending, stream)
+                    });
+                let until = Instant::now() + Duration::from_secs(2);
+                while !sending.is_finished() && Instant::now() < until {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                let ended = sending.is_finished();
+                // Lets a send that did not end go, so a failure is reported and not hung on.
+                a.full.store(false, Ordering::SeqCst);
+                assert!(
+                    sending.join().unwrap().is_err() && ended,
+                    "closed: {close_stream}"
+                );
+                drop(stream);
+            });
+        }
     }
 
     /// A wire that counts the frames it carries by kind.

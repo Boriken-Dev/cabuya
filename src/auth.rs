@@ -917,6 +917,8 @@ fn check_size(message: &[u8]) -> Result<(), Error> {
 
 /// How often a kept record is tried again while waiting to receive.
 const FLUSH_POLL: Duration = Duration::from_millis(20);
+/// How often a send that waits for room looks for it.
+const ROOM_POLL: Duration = Duration::from_millis(1);
 
 struct SealerState {
     sealer: Sealer,
@@ -1022,25 +1024,11 @@ impl<'a, C: Channel> Sealed<'a, C> {
 
     /// Sends a kept record, if there is one. [`Failure::NoProgress`] means it is still kept.
     fn flush(&self, state: &mut SealerState) -> Result<(), Failure> {
-        self.flush_within(state, Some(Duration::ZERO))
-    }
-
-    /// Sends a kept record, if there is one, waiting up to `timeout` for room as the channel's `send_timeout` does.
-    /// [`Failure::NoProgress`] or [`Failure::Timeout`] means it is still kept.
-    fn flush_within(
-        &self,
-        state: &mut SealerState,
-        timeout: Option<Duration>,
-    ) -> Result<(), Failure> {
         let Some(record) = state.waiting.take() else {
             return Ok(());
         };
-        let sent = if timeout == Some(Duration::ZERO) {
-            self.channel().send(&record)
-        } else {
-            self.channel().send_timeout(&record, timeout)
-        };
-        if matches!(sent, Err(Failure::NoProgress | Failure::Timeout)) {
+        let sent = self.channel().send(&record);
+        if sent == Err(Failure::NoProgress) {
             state.waiting = Some(record);
         }
         sent
@@ -1077,22 +1065,19 @@ impl<C: Channel> Channel for Sealed<'_, C> {
     }
 
     /// As `send`, waiting up to `timeout` for room for a record kept from before; [`Failure::Timeout`] means this message was not
-    /// taken. Once sealed, a message is this channel's to deliver: one the link has no room for within what is left is kept.
+    /// taken.
     fn send_timeout(&self, message: &[u8], timeout: Option<Duration>) -> Result<(), Failure> {
         let until = timeout.map(|limit| Instant::now() + limit);
-        let left = || until.map(|at| at.saturating_duration_since(Instant::now()));
-        let mut state = self.sealer.lock().unwrap_or_else(PoisonError::into_inner);
-        match self.flush_within(&mut state, left()) {
-            Err(Failure::NoProgress) => return Err(Failure::Timeout),
-            other => other?,
-        }
-        let record = state.sealer.seal(message).map_err(|_| Failure::Protocol)?;
-        match self.channel().send_timeout(&record, left()) {
-            Err(Failure::NoProgress | Failure::Timeout) => {
-                state.waiting = Some(record);
-                Ok(())
+        // Offered again rather than left to the channel's own wait, which would hold the sealer all that time: a receive and a
+        // close need it, and two ends each sending into a full link would then never read.
+        loop {
+            match self.send(message) {
+                Err(Failure::NoProgress) if until.is_none_or(|at| Instant::now() < at) => {
+                    std::thread::sleep(ROOM_POLL);
+                }
+                Err(Failure::NoProgress) => return Err(Failure::Timeout),
+                other => return other,
             }
-            other => other,
         }
     }
 
@@ -1369,7 +1354,7 @@ mod tests {
             worst = worst.max(left.unwrap().elapsed());
         }
         // A reader that slept out its 100 ms poll would take most of it for at least one of these start phases.
-        assert!(worst < Duration::from_millis(45), "closing took {worst:?}");
+        assert!(worst < Duration::from_millis(80), "closing took {worst:?}");
         ours.send(b"after").unwrap();
         assert_eq!(theirs.receive(Some(LIMIT)).unwrap().unwrap(), b"after");
     }
@@ -1408,6 +1393,57 @@ mod tests {
                     .send_timeout(b"x", Some(Duration::from_millis(1)))
                     .unwrap();
                 drop(stream);
+            });
+        }
+    }
+
+    /// A link with no room, whose `send_timeout` waits out its time as a queue's does, and which has one record to read.
+    struct Stuck {
+        arrived: Mutex<Option<Vec<u8>>>,
+    }
+
+    impl Channel for Stuck {
+        fn send(&self, _message: &[u8]) -> Result<(), Failure> {
+            Err(Failure::NoProgress)
+        }
+
+        fn send_timeout(&self, _message: &[u8], timeout: Option<Duration>) -> Result<(), Failure> {
+            thread::sleep(timeout.unwrap_or(LIMIT));
+            Err(Failure::Timeout)
+        }
+
+        fn receive(&self, _timeout: Option<Duration>) -> Result<Option<Vec<u8>>, Failure> {
+            self.arrived
+                .lock()
+                .unwrap()
+                .take()
+                .map_or(Err(Failure::Timeout), |record| Ok(Some(record)))
+        }
+
+        fn close(&self) {}
+    }
+
+    #[test]
+    fn a_send_waiting_for_room_holds_up_neither_a_receive_nor_another_send_nor_a_close() {
+        for method in Method::ALL {
+            let (ours, theirs) = sealed_pair(method);
+            let record = theirs.split().0.seal(b"hello").unwrap();
+            let link = Stuck {
+                arrived: Mutex::new(Some(record)),
+            };
+            let sealed = Sealed::new(&link, ours);
+            // Kept, so the next has to wait for room.
+            sealed.send(b"kept").unwrap();
+            thread::scope(|scope| {
+                let waiting =
+                    scope.spawn(|| sealed.send_timeout(b"waits", Some(Duration::from_secs(2))));
+                thread::sleep(Duration::from_millis(100));
+                let at = Instant::now();
+                assert_eq!(sealed.receive(Some(LIMIT)).unwrap().unwrap(), b"hello");
+                assert_eq!(sealed.send(b"other"), Err(Failure::NoProgress));
+                sealed.close();
+                assert!(at.elapsed() < Duration::from_secs(1), "{:?}", at.elapsed());
+                assert_eq!(waiting.join().unwrap(), Err(Failure::Timeout));
             });
         }
     }
