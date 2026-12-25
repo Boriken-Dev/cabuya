@@ -957,18 +957,17 @@ mod tests {
     #[test]
     fn a_granted_target_that_is_not_there_says_so() {
         let _deadline = crate::deadline::within(120);
-        let free = TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap();
-        let target: Target = free.to_string().parse().unwrap();
+        // A port no system hands out by itself: one just freed may be another test's by now.
+        let target: Target = "127.0.0.1:1".parse().unwrap();
         let store = MemoryPeers::default();
         store.put(&grant(PeerRecord::new("peer"), &target)).unwrap();
         with_link(&store, |mux| {
             let stream = connect(mux, &target).unwrap();
             assert_eq!(stream.receive(Some(WAIT)), Err(Failure::Permission));
+            let end = stream.end();
             assert!(
-                matches!(stream.end(), Some(StreamEnd::Refused(why)) if why.contains("reached"))
+                matches!(&end, Some(StreamEnd::Refused(why)) if why.contains("reached")),
+                "{end:?}"
             );
         });
     }

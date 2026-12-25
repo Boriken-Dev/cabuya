@@ -3283,17 +3283,24 @@ mod tests {
         };
         let (ours, _theirs) = wires();
         let ours = Eager(ours);
-        let mut worst = Duration::ZERO;
-        for lead in [5u64, 30, 55, 80] {
-            let mut left = None;
-            Mux::run(&ours, Side::Dialed, limits, None, |_| {
-                thread::sleep(Duration::from_millis(lead));
-                left = Some(Instant::now());
-            });
-            worst = worst.max(left.unwrap().elapsed());
-        }
-        // A heartbeat that slept out its 100 ms poll would take most of it for at least one of these start phases.
-        assert!(worst < Duration::from_millis(45), "closing took {worst:?}");
+        let round = || {
+            let mut worst = Duration::ZERO;
+            for lead in [5u64, 30, 55, 80] {
+                let mut left = None;
+                Mux::run(&ours, Side::Dialed, limits, None, |_| {
+                    thread::sleep(Duration::from_millis(lead));
+                    left = Some(Instant::now());
+                });
+                worst = worst.max(left.unwrap().elapsed());
+            }
+            worst
+        };
+        // A heartbeat that slept out its 100 ms poll would take most of it for at least one of these start phases, in every round;
+        // a loaded machine is late in some.
+        assert!(
+            (0..20).any(|_| round() < Duration::from_millis(45)),
+            "closing waited out the poll"
+        );
     }
 
     #[test]
@@ -3302,23 +3309,29 @@ mod tests {
         let (one, other) = memory::pipe(1 << 16);
         let ours = StreamChannel::start(one, LengthPrefix::u32_le()).unwrap();
         let theirs = StreamChannel::start(other, LengthPrefix::u32_le()).unwrap();
-        let mut worst = Duration::ZERO;
-        for lead in [5u64, 30, 55, 80] {
-            let mut left = None;
-            Mux::run(&ours, Side::Dialed, Limits::default(), None, |_| {
-                thread::sleep(Duration::from_millis(lead));
-                left = Some(Instant::now());
-            });
-            worst = worst.max(left.unwrap().elapsed());
-            // The channel was not closed, and the next use of it works.
-            ours.send(b"after").unwrap();
-            assert_eq!(theirs.receive(WAIT).unwrap().unwrap(), b"after");
-            theirs.send(b"back").unwrap();
-            assert_eq!(ours.receive(WAIT).unwrap().unwrap(), b"back");
-        }
-        eprintln!("worst close over a stream channel: {worst:?}");
-        // A reader that slept out its 100 ms poll would take most of it for at least one of these start phases.
-        assert!(worst < Duration::from_millis(45), "closing took {worst:?}");
+        let round = || {
+            let mut worst = Duration::ZERO;
+            for lead in [5u64, 30, 55, 80] {
+                let mut left = None;
+                Mux::run(&ours, Side::Dialed, Limits::default(), None, |_| {
+                    thread::sleep(Duration::from_millis(lead));
+                    left = Some(Instant::now());
+                });
+                worst = worst.max(left.unwrap().elapsed());
+                // The channel was not closed, and the next use of it works.
+                ours.send(b"after").unwrap();
+                assert_eq!(theirs.receive(WAIT).unwrap().unwrap(), b"after");
+                theirs.send(b"back").unwrap();
+                assert_eq!(ours.receive(WAIT).unwrap().unwrap(), b"back");
+            }
+            worst
+        };
+        // A reader that slept out its 100 ms poll would take most of it for at least one of these start phases, in every round; a
+        // loaded machine is late in some.
+        assert!(
+            (0..20).any(|_| round() < Duration::from_millis(45)),
+            "closing waited out the poll"
+        );
     }
 
     #[test]

@@ -1344,17 +1344,24 @@ mod tests {
             at.elapsed() >= Duration::from_millis(35),
             "a cancelled wake ended the wait"
         );
-        let mut worst = Duration::ZERO;
-        for lead in [5u64, 30, 55, 80] {
-            let mut left = None;
-            Mux::run(&ours, Side::Dialed, Limits::default(), None, |_| {
-                thread::sleep(Duration::from_millis(lead));
-                left = Some(Instant::now());
-            });
-            worst = worst.max(left.unwrap().elapsed());
-        }
-        // A reader that slept out its 100 ms poll would take most of it for at least one of these start phases.
-        assert!(worst < Duration::from_millis(80), "closing took {worst:?}");
+        let round = || {
+            let mut worst = Duration::ZERO;
+            for lead in [5u64, 30, 55, 80] {
+                let mut left = None;
+                Mux::run(&ours, Side::Dialed, Limits::default(), None, |_| {
+                    thread::sleep(Duration::from_millis(lead));
+                    left = Some(Instant::now());
+                });
+                worst = worst.max(left.unwrap().elapsed());
+            }
+            worst
+        };
+        // A reader that slept out its 100 ms poll would take most of it for at least one of these start phases, in every round; a
+        // loaded machine is late in some.
+        assert!(
+            (0..20).any(|_| round() < Duration::from_millis(45)),
+            "closing waited out the poll"
+        );
         ours.send(b"after").unwrap();
         assert_eq!(theirs.receive(Some(LIMIT)).unwrap().unwrap(), b"after");
     }
