@@ -31,9 +31,10 @@ const POLL: Duration = Duration::from_millis(100);
 const CONTROL_WAIT: Duration = Duration::from_secs(30);
 /// How long one part of a message already begun may wait on a full link, since the rest of it cannot be taken back.
 const PART_WAIT: Duration = Duration::from_secs(30);
-/// How long a reader waits on an idle stream before it gives back credit it still owes. Half a window is otherwise what it waits
-/// for, which a peer that starts its streams with a smaller window than this side's could be left waiting on; this way a small
-/// call costs a credit frame only when the stream goes quiet, and off the call's path.
+/// How long this side keeps credit it owes, while its reader calls `receive`, before giving it back short of half a window. A
+/// sender on a long path waits for this credit, so holding it costs that path at most this much a round trip, where half a window
+/// can take it longer than the round trip to send; and a peer whose streams start with a smaller window than this side's is never
+/// left waiting for the half. A small call far shorter than this seldom costs a credit frame.
 const CREDIT_GRACE: Duration = Duration::from_millis(2);
 /// What a stream is told when its link's channel reports that the peer's access was taken away.
 const REVOKED: &str = "this peer may no longer use this link";
@@ -385,9 +386,8 @@ struct StreamState {
     held: usize,
     /// What this side has read and not yet given back as credit.
     unreturned: u32,
-    /// When a reader first found nothing to read while credit was owed; a message read clears it. Kept here rather than in one
-    /// `receive`, so a reader polling with short timeouts still gives the credit back once the stream has been quiet long enough.
-    quiet_since: Option<Instant>,
+    /// When the oldest of `unreturned` was read; `None` while nothing is owed.
+    owed_since: Option<Instant>,
     /// What this side may still send.
     credit: i64,
     /// The peer will send nothing more, and may still read.
@@ -406,7 +406,7 @@ impl StreamState {
             partial: Vec::new(),
             held: 0,
             unreturned: 0,
-            quiet_since: None,
+            owed_since: None,
             credit: i64::from(window),
             peer_finished: false,
             finished: false,
@@ -416,16 +416,28 @@ impl StreamState {
 }
 
 impl StreamState {
-    /// Counts `bytes` read, and answers the credit to give back now: all that is owed, once that is half the stream's window.
+    /// Counts `bytes` read, and answers the credit to give back now: all that is owed, once that is half the stream's window or
+    /// the oldest of it has been owed for [`CREDIT_GRACE`].
     ///
     /// The peer has at least its window less what is held, in flight and owed, so with less than a window owed a reader that has
-    /// taken everything always leaves the peer some credit, which is all a sender needs to start a message of any size. Owed
-    /// credit is also given back when a reader waits on an idle stream: see `CREDIT_GRACE`.
+    /// taken everything always leaves the peer some credit, which is all a sender needs to start a message of any size.
     fn read(&mut self, bytes: usize) -> Option<u32> {
-        let bytes = u32::try_from(bytes).unwrap_or(u32::MAX);
-        self.quiet_since = None;
-        self.unreturned = self.unreturned.saturating_add(bytes);
-        (self.unreturned >= (self.window / 2).max(1)).then(|| core::mem::take(&mut self.unreturned))
+        if bytes == 0 {
+            return None;
+        }
+        self.unreturned = self
+            .unreturned
+            .saturating_add(u32::try_from(bytes).unwrap_or(u32::MAX));
+        let now = Instant::now();
+        let since = *self.owed_since.get_or_insert(now);
+        (self.unreturned >= (self.window / 2).max(1) || now >= since + CREDIT_GRACE)
+            .then(|| self.give_back())
+    }
+
+    /// Takes all the credit owed, for a frame that gives it back.
+    fn give_back(&mut self) -> u32 {
+        self.owed_since = None;
+        core::mem::take(&mut self.unreturned)
     }
 }
 
@@ -1618,16 +1630,14 @@ impl<C: Channel> Channel for Stream<'_, C> {
             if entry.peer_finished {
                 return Ok(None);
             }
-            if entry.unreturned == 0 {
+            let Some(since) = entry.owed_since else {
                 state = wait(&self.shared.changed, state, until).ok_or(Failure::Timeout)?;
                 continue;
-            }
-            // Credit still owed goes back once the stream has been quiet for `CREDIT_GRACE`.
+            };
             let now = Instant::now();
-            let due = *entry.quiet_since.get_or_insert(now) + CREDIT_GRACE;
+            let due = since + CREDIT_GRACE;
             if now >= due {
-                let bytes = core::mem::take(&mut entry.unreturned);
-                entry.quiet_since = None;
+                let bytes = entry.give_back();
                 drop(state);
                 let _ = control(
                     self.hold.channel(),
@@ -2485,6 +2495,21 @@ mod tests {
     }
 
     #[test]
+    fn credit_goes_back_at_half_a_window_or_once_the_oldest_of_it_is_past_the_grace() {
+        let mut stream = StreamState::new("x".to_owned(), 1 << 20);
+        assert_eq!(stream.read(0), None);
+        assert_eq!(stream.owed_since, None);
+        assert_eq!(stream.read((1 << 19) - 1), None);
+        stream.owed_since = Some(Instant::now());
+        assert_eq!(stream.read(1), Some(1 << 19));
+        // Data that never stops arriving, far under half a window: a sender on a long path is waiting for this.
+        assert_eq!(stream.read(1024), None);
+        thread::sleep(CREDIT_GRACE);
+        assert_eq!(stream.read(1024), Some(2048));
+        assert_eq!((stream.unreturned, stream.owed_since), (0, None));
+    }
+
+    #[test]
     fn a_small_call_is_two_frames_and_credit_goes_back_by_half_windows() {
         let limits = Limits {
             window: 64 * 1024,
@@ -2515,11 +2540,12 @@ mod tests {
         });
         for side in [&a, &b] {
             assert_eq!(side.sent(DATA), calls);
-            // 1000 KiB read each way is 31 whole half windows; the rest is a stream gone quiet for `CREDIT_GRACE`, which a loaded machine
-            // sees now and then between two calls. One a message would be 1000.
+            // 1000 KiB read each way is 31 whole half windows, and `CREDIT_GRACE` gives some back sooner; one a message would be 1000.
             let credits = side.sent(CREDIT);
-            eprintln!("credit frames for {calls} calls: {credits}");
-            assert!((31..200).contains(&credits), "{credits} credit frames");
+            assert!(
+                (31..calls / 2).contains(&credits),
+                "{credits} credit frames"
+            );
         }
     }
 
@@ -2991,7 +3017,7 @@ mod tests {
         against(limits, &[open(1), data(1, 100)], |mux, theirs| {
             let incoming = accepted(mux);
             assert_eq!(incoming.stream.receive(WAIT).unwrap().unwrap().len(), 100);
-            // Under half the window read, the credit goes back once the reader waits on a quiet stream; no ping comes first.
+            // Under half the window read, the credit goes back once it has been owed for the grace; no ping comes first.
             assert_eq!(
                 incoming.stream.receive(Some(Duration::from_millis(50))),
                 Err(Failure::Timeout)

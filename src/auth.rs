@@ -1456,6 +1456,53 @@ mod tests {
     }
 
     #[test]
+    fn a_stream_of_an_owned_link_the_peer_dropped_in_order_is_draining_until_it_is_read() {
+        use crate::mux::{Limits, LinkStream as _, Mux, Side, StreamLife};
+        for finish_ours in [false, true] {
+            let (dialed, answered) = sealed_pair(Method::Noise);
+            let (one, other) = framed();
+            let near = Mux::start(
+                Sealed::owning(one, dialed),
+                Side::Dialed,
+                Limits::default(),
+                None,
+            );
+            let far = Mux::start(
+                Sealed::owning(other, answered),
+                Side::Answered,
+                Limits::default(),
+                None,
+            );
+            let ours = near.open("reply").unwrap();
+            let theirs = far.accept(Some(LIMIT)).unwrap().unwrap().stream;
+            if finish_ours {
+                ours.finish().unwrap();
+                assert_eq!(theirs.receive(Some(LIMIT)), Ok(None));
+            }
+            for part in 0..20u8 {
+                theirs.send(&[part; 4096]).unwrap();
+            }
+            theirs.finish().unwrap();
+            // The last of that side: its link closes with the stream.
+            drop(far);
+            drop(theirs);
+            let until = Instant::now() + Duration::from_millis(300);
+            let mut draining = false;
+            while Instant::now() < until {
+                let life = ours.life();
+                assert_ne!(life, StreamLife::Gone, "what it sent was not read yet");
+                draining |= life == StreamLife::Draining;
+                thread::sleep(Duration::from_millis(1));
+            }
+            assert!(draining);
+            for part in 0..20u8 {
+                assert_eq!(ours.receive(Some(LIMIT)).unwrap().unwrap(), [part; 4096]);
+            }
+            assert_eq!(ours.receive(Some(LIMIT)), Ok(None));
+        }
+    }
+
+    #[test]
     fn a_kept_record_goes_while_only_receiving() {
         for method in Method::ALL {
             let (ours, theirs) = sealed_pair(method);
