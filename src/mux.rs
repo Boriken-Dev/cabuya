@@ -70,6 +70,10 @@ pub struct Limits {
     pub max_streams: usize,
     /// Streams open at once speaking one protocol.
     pub max_per_protocol: usize,
+    /// Streams the peer has ended and this side has not let go of yet, held beyond `max_streams` and `max_per_protocol`. The peer
+    /// stops counting a stream when it closes it, so without these its next open is refused for work still winding down here;
+    /// without a bound a peer opening and closing in a loop would pile that work up. Zero counts an ended stream as an open one.
+    pub max_ended: usize,
     /// Bytes a peer may send on a stream ahead of what has been read. A message may overrun by its own size, so a message
     /// larger than this can still pass one at a time. It is the credit both sides assume at a stream's start, so it has to be the
     /// same on both sides; a side that wants more on one stream grants it with [`Stream::grant`], up to `max_window`.
@@ -118,6 +122,7 @@ impl Default for Limits {
         Self {
             max_streams: 32,
             max_per_protocol: 16,
+            max_ended: 32,
             window: 1024 * 1024,
             max_window: 1024 * 1024,
             auto_window: false,
@@ -1133,13 +1138,22 @@ impl<C: Channel> Reader<'_, '_, C> {
             state.opens_this_minute = 0;
         }
         state.opens_this_minute = state.opens_this_minute.saturating_add(1);
-        let same = state
+        let ended = state
             .streams
             .values()
-            .filter(|held| held.protocol == protocol)
+            .filter(|held| held.ended.is_some())
             .count();
-        if state.streams.len() >= limits.max_streams
-            || same >= limits.max_per_protocol
+        let (mut same, mut same_ended) = (0, 0);
+        for held in state.streams.values() {
+            if held.protocol == protocol {
+                same += 1;
+                same_ended += usize::from(held.ended.is_some());
+            }
+        }
+        // Those the peer has ended are not open, up to `max_ended` of them; past that each counts.
+        let open = |held: usize, ended: usize| held - ended.min(limits.max_ended);
+        if open(state.streams.len(), ended) >= limits.max_streams
+            || open(same, same_ended) >= limits.max_per_protocol
             || state.pending.len() >= limits.max_pending_opens
             || state.opens_this_minute > limits.max_opens_per_minute
             || metadata.len() > limits.max_metadata
@@ -3192,6 +3206,76 @@ mod tests {
                 mux.accept(Some(Duration::from_millis(50))).err(),
                 Some(Failure::Timeout)
             );
+        });
+    }
+
+    fn close(stream: u32) -> Frame {
+        Frame::Close {
+            stream,
+            reason: CloseReason::Done,
+            text: String::new(),
+        }
+    }
+
+    #[test]
+    fn a_stream_the_peer_ended_makes_room_before_its_handler_lets_go() {
+        // By the protocol's limit and by the link's: each peer never has more than two open.
+        for limits in [
+            Limits {
+                max_streams: 2,
+                ..Limits::default()
+            },
+            Limits {
+                max_per_protocol: 2,
+                ..Limits::default()
+            },
+        ] {
+            against(
+                limits,
+                &[open(1), open(3), close(1), open(5), close(3), open(7)],
+                |mux, _| {
+                    let held: Vec<_> = (0..4).map(|_| accepted(mux)).collect();
+                    assert_eq!(held[0].stream.end(), Some(StreamEnd::PeerClosed));
+                    assert_eq!(held[3].stream.end(), None);
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn streams_the_peer_ended_are_held_up_to_a_bound() {
+        let limits = Limits {
+            max_streams: 1,
+            max_ended: 2,
+            ..Limits::default()
+        };
+        against(
+            limits,
+            &[
+                open(1),
+                close(1),
+                open(3),
+                close(3),
+                open(5),
+                close(5),
+                open(7),
+            ],
+            |mux, theirs| {
+                // One may be open and two ended be held; the third ended one counts, and takes the open one's place.
+                assert_eq!(told(theirs), refused_with(7));
+                let held: Vec<_> = (0..3).map(|_| accepted(mux)).collect();
+                drop(held);
+                theirs.out.send(open(9).encode()).unwrap();
+                accepted(mux);
+            },
+        );
+        let limits = Limits {
+            max_streams: 1,
+            max_ended: 0,
+            ..Limits::default()
+        };
+        against(limits, &[open(1), close(1), open(3)], |_, theirs| {
+            assert_eq!(told(theirs), refused_with(3));
         });
     }
 

@@ -16,6 +16,8 @@ const MAX_REASON = 256;
 export const DEFAULT_LIMITS = Object.freeze({
   maxStreams: 32,
   maxPerProtocol: 16,
+  /** Streams the peer has ended and this side has not closed yet, held beyond the two above. Zero counts them as open. */
+  maxEnded: 32,
   window: 1024 * 1024,
   maxWindow: 1024 * 1024,
   maxMessage: 16 * 1024 * 1024,
@@ -295,6 +297,14 @@ class Mux {
     return Promise.resolve(this.link.send(encodeFrame(frame)));
   }
 
+  /** Whether the peer may open one more: a stream it has ended is not open, up to `maxEnded` of them. */
+  hasRoomFor(protocol) {
+    const held = [...this.streams.values()];
+    const open = (streams) => streams.length - Math.min(streams.filter((stream) => stream.ended !== null).length, this.limits.maxEnded);
+    return open(held) < this.limits.maxStreams
+      && open(held.filter((stream) => stream.protocol === protocol)) < this.limits.maxPerProtocol;
+  }
+
   countOf(protocol) {
     let count = 0;
     for (const stream of this.streams.values()) if (stream.protocol === protocol) count += 1;
@@ -351,7 +361,7 @@ class Mux {
         this.opensThisMinute = 0;
       }
       this.opensThisMinute += 1;
-      if (this.streams.size >= this.limits.maxStreams || this.countOf(frame.protocol) >= this.limits.maxPerProtocol
+      if (!this.hasRoomFor(frame.protocol)
         || this.pending.length >= this.limits.maxPendingOpens || this.opensThisMinute > this.limits.maxOpensPerMinute
         || frame.metadata.length > this.limits.maxMetadata) {
         this.send({ kind: 'close', stream: frame.stream, reason: 'refused', text: 'over a limit' }).catch(() => {});

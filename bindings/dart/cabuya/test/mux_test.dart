@@ -499,6 +499,39 @@ void main() {
     },
   );
 
+  test(
+    'a stream the peer ended makes room before this side closes it, up to a bound',
+    () async {
+      for (final (limits, held) in [
+        (const MuxLimits(maxStreams: 1, maxEnded: 2), 3),
+        (const MuxLimits(maxPerProtocol: 1, maxEnded: 2), 3),
+        (const MuxLimits(maxStreams: 1, maxEnded: 0), 1),
+      ]) {
+        final sent = <Frame>[];
+        final link = StreamController<Uint8List>(sync: true);
+        final mux = Mux(
+          incoming: link.stream,
+          send: (message) async => sent.add(Frame.decode(message)!),
+          side: Side.answered,
+          limits: limits,
+        );
+        var id = -1;
+        void open() => link.add(OpenFrame(id += 2, 'x', Uint8List(0)).encode());
+        for (var count = 0; count < held; count += 1) {
+          open();
+          link.add(CloseFrame(id, CloseReason.done).encode());
+        }
+        expect(sent, isEmpty);
+        // One may be open and `maxEnded` ended be held; one more ended takes the open one's place.
+        open();
+        expect((sent.single as CloseFrame).reason, CloseReason.refused);
+        (await mux.accept().timeout(_wait))!.close();
+        open();
+        expect(sent, hasLength(1));
+      }
+    },
+  );
+
   test('an open the link cannot send leaves no stream behind', () async {
     final mux = Mux(
       incoming: StreamController<Uint8List>().stream,

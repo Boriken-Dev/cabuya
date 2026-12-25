@@ -202,6 +202,7 @@ final class MuxLimits {
   const MuxLimits({
     this.maxStreams = 32,
     this.maxPerProtocol = 16,
+    this.maxEnded = 32,
     this.window = 1024 * 1024,
     this.maxWindow = 1024 * 1024,
     this.maxMessage = 16 * 1024 * 1024,
@@ -213,6 +214,10 @@ final class MuxLimits {
   });
   final int maxStreams;
   final int maxPerProtocol;
+
+  /// Streams the peer has ended and this side has not closed yet, held beyond [maxStreams] and [maxPerProtocol]: the peer stops
+  /// counting a stream when it closes it. Zero counts an ended stream as an open one.
+  final int maxEnded;
 
   /// The credit both sides assume at a stream's start, so it is the same on both.
   final int window;
@@ -559,6 +564,18 @@ final class Mux {
     }
   }
 
+  /// Whether the peer may open one more: a stream it has ended is not open, up to [MuxLimits.maxEnded] of them.
+  bool _hasRoomFor(String protocol) {
+    int open(Iterable<MuxStream> held) {
+      final ended = held.where((stream) => stream._ended != null).length;
+      return held.length - min(ended, limits.maxEnded);
+    }
+
+    final same = _streams.values.where((held) => held.protocol == protocol);
+    return open(_streams.values) < limits.maxStreams &&
+        open(same) < limits.maxPerProtocol;
+  }
+
   void _opened(int id, String protocol, Uint8List metadata) {
     final peerIsOdd = _side == Side.answered;
     // An id from the wrong side's range, or one already used, is a peer not speaking this at all.
@@ -569,8 +586,7 @@ final class Mux {
       _opensThisMinute = 0;
     }
     _opensThisMinute += 1;
-    if (_streams.length >= limits.maxStreams ||
-        _countOf(protocol) >= limits.maxPerProtocol ||
+    if (!_hasRoomFor(protocol) ||
         _pending.length >= limits.maxPendingOpens ||
         _opensThisMinute > limits.maxOpensPerMinute ||
         metadata.length > limits.maxMetadata) {

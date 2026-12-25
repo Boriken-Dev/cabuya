@@ -290,6 +290,31 @@ test('opens past the limits are refused and held for nobody', async () => {
   assert.ok(await mux.accept());
 });
 
+test('a stream the peer ended makes room before this side closes it, up to a bound', async () => {
+  const refused = (stream) => ({ kind: 'close', stream, reason: 'refused', text: 'over a limit' });
+  const openAndClose = (frame, stream) => {
+    frame({ kind: 'open', stream, protocol: 'x' });
+    frame({ kind: 'close', stream, reason: 'done', text: '' });
+  };
+  for (const limits of [{ maxStreams: 1, maxEnded: 2 }, { maxPerProtocol: 1, maxEnded: 2 }]) {
+    const { mux, sent, frame } = against(limits);
+    openAndClose(frame, 1);
+    openAndClose(frame, 3);
+    openAndClose(frame, 5);
+    assert.deepEqual(sent, []);
+    // One may be open and two ended be held; the third ended one takes the open one's place.
+    frame({ kind: 'open', stream: 7, protocol: 'x' });
+    assert.deepEqual(sent, [refused(7)]);
+    (await mux.accept()).close();
+    frame({ kind: 'open', stream: 9, protocol: 'x' });
+    assert.equal(sent.length, 1);
+  }
+  const { sent, frame } = against({ maxStreams: 1, maxEnded: 0 });
+  openAndClose(frame, 1);
+  frame({ kind: 'open', stream: 3, protocol: 'x' });
+  assert.deepEqual(sent, [refused(3)]);
+});
+
 test('a frame no peer may send ends the link', async () => {
   for (const frames of [[2], [1, 1], [3, 1]]) {
     const { mux, frame } = against();

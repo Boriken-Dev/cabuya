@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- A peer that keeps to the limits is no longer refused with `over a limit` when it opens a stream right after closing one that this side's handler still holds: up to `Limits::max_ended` (default 32; `maxEnded` in Dart and JavaScript) ended streams are held beyond `max_streams` and `max_per_protocol`. The bound stays, and the wire is unchanged.
 - The `max_message` parameter of `prove`, `prove_out` and `answer` is now `session_message`: it limits the messages of the established session, not the proof's own frames, which `MAX_PROOF_MESSAGE` bounds.
 - Closing a `Mux` no longer waits up to 100 ms for its reader: the mux calls `Channel::wake` on the channel when it stops, which ends the reader's blocked `receive` at once and leaves the channel open for reuse. A channel that does not implement `wake` (the default does nothing) is still noticed within the reader's 100 ms poll.
 - Closing a `Mux` no longer waits up to 100 ms for its heartbeat: the heartbeat waits on the condition the close notifies. The heartbeat's interval and the wire are unchanged.
