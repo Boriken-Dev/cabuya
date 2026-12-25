@@ -31,6 +31,10 @@ const POLL: Duration = Duration::from_millis(100);
 const CONTROL_WAIT: Duration = Duration::from_secs(30);
 /// How long one part of a message already begun may wait on a full link, since the rest of it cannot be taken back.
 const PART_WAIT: Duration = Duration::from_secs(30);
+/// How long a reader waits on an idle stream before it gives back credit it still owes. Half a window is otherwise what it waits
+/// for, which a peer that starts its streams with a smaller window than this side's could be left waiting on; this way a small
+/// call costs a credit frame only when the stream goes quiet, and off the call's path.
+const CREDIT_GRACE: Duration = Duration::from_millis(2);
 /// What a stream is told when its link's channel reports that the peer's access was taken away.
 const REVOKED: &str = "this peer may no longer use this link";
 /// The longest protocol token, which an `OPEN` carries.
@@ -379,6 +383,8 @@ struct StreamState {
     partial: Vec<u8>,
     /// What the peer has sent and this side has not read.
     held: usize,
+    /// What this side has read and not yet given back as credit.
+    unreturned: u32,
     /// What this side may still send.
     credit: i64,
     /// The peer will send nothing more, and may still read.
@@ -396,11 +402,25 @@ impl StreamState {
             incoming: VecDeque::new(),
             partial: Vec::new(),
             held: 0,
+            unreturned: 0,
             credit: i64::from(window),
             peer_finished: false,
             finished: false,
             ended: None,
         }
+    }
+}
+
+impl StreamState {
+    /// Counts `bytes` read, and answers the credit to give back now: all that is owed, once that is half the stream's window.
+    ///
+    /// The peer has at least its window less what is held, in flight and owed, so with less than a window owed a reader that has
+    /// taken everything always leaves the peer some credit, which is all a sender needs to start a message of any size. Owed
+    /// credit is also given back when a reader waits on an idle stream: see `CREDIT_GRACE`.
+    fn read(&mut self, bytes: usize) -> Option<u32> {
+        let bytes = u32::try_from(bytes).unwrap_or(u32::MAX);
+        self.unreturned = self.unreturned.saturating_add(bytes);
+        (self.unreturned >= (self.window / 2).max(1)).then(|| core::mem::take(&mut self.unreturned))
     }
 }
 
@@ -1528,21 +1548,25 @@ impl<C: Channel> Channel for Stream<'_, C> {
 
     fn receive(&self, timeout: Option<Duration>) -> Result<Option<Vec<u8>>, Failure> {
         let until = timeout.map(|limit| Instant::now() + limit);
+        // When credit still owed goes back if nothing arrives: see `CREDIT_GRACE`.
+        let mut grace: Option<Instant> = None;
         let mut state = self.shared.lock();
         loop {
             let entry = state.streams.get_mut(&self.id).ok_or(Failure::Protocol)?;
             if let Some(message) = entry.incoming.pop_front() {
                 entry.held = entry.held.saturating_sub(message.len());
+                let owed = entry.read(message.len());
                 drop(state);
-                let bytes = u32::try_from(message.len()).unwrap_or(u32::MAX);
-                // Reading frees room, so this is where credit goes back. A link that has gone reports that on the next call.
-                let _ = control(
-                    self.hold.channel(),
-                    &Frame::Credit {
-                        stream: self.id,
-                        bytes,
-                    },
-                );
+                // A link that has gone reports that on the next call.
+                if let Some(bytes) = owed {
+                    let _ = control(
+                        self.hold.channel(),
+                        &Frame::Credit {
+                            stream: self.id,
+                            bytes,
+                        },
+                    );
+                }
                 return Ok(Some(message));
             }
             if let Some(end) = &entry.ended {
@@ -1551,7 +1575,32 @@ impl<C: Channel> Channel for Stream<'_, C> {
             if entry.peer_finished {
                 return Ok(None);
             }
-            state = wait(&self.shared.changed, state, until).ok_or(Failure::Timeout)?;
+            if entry.unreturned == 0 {
+                state = wait(&self.shared.changed, state, until).ok_or(Failure::Timeout)?;
+                continue;
+            }
+            let now = Instant::now();
+            let due = *grace.get_or_insert(now + CREDIT_GRACE);
+            if now >= due {
+                let bytes = core::mem::take(&mut entry.unreturned);
+                drop(state);
+                let _ = control(
+                    self.hold.channel(),
+                    &Frame::Credit {
+                        stream: self.id,
+                        bytes,
+                    },
+                );
+                state = self.shared.lock();
+                continue;
+            }
+            if until.is_some_and(|until| until <= now) {
+                return Err(Failure::Timeout);
+            }
+            let next = until.map_or(due, |until| until.min(due));
+            // Past `next` already: look again, and the checks above decide.
+            state =
+                wait(&self.shared.changed, state, Some(next)).unwrap_or_else(|| self.shared.lock());
         }
     }
 
@@ -2318,6 +2367,258 @@ mod tests {
         });
     }
 
+    /// A wire that counts the frames it carries by kind.
+    struct Counted {
+        wire: Wire,
+        kinds: [std::sync::atomic::AtomicUsize; 8],
+    }
+
+    impl Counted {
+        fn new(wire: Wire) -> Self {
+            Self {
+                wire,
+                kinds: Default::default(),
+            }
+        }
+
+        fn sent(&self, kind: u8) -> usize {
+            self.kinds[usize::from(kind)].load(Ordering::SeqCst)
+        }
+    }
+
+    impl Channel for Counted {
+        fn send(&self, message: &[u8]) -> Result<(), Failure> {
+            if let Some(counter) = message
+                .first()
+                .and_then(|&kind| self.kinds.get(usize::from(kind)))
+            {
+                counter.fetch_add(1, Ordering::SeqCst);
+            }
+            self.wire.send(message)
+        }
+
+        fn receive(&self, timeout: Option<Duration>) -> Result<Option<Vec<u8>>, Failure> {
+            self.wire.receive(timeout)
+        }
+
+        fn close(&self) {}
+    }
+
+    #[test]
+    fn a_small_call_is_two_frames_and_credit_goes_back_by_half_windows() {
+        let limits = Limits {
+            window: 64 * 1024,
+            ..Limits::default()
+        };
+        let (a, b) = wires();
+        let (a, b) = (Counted::new(a), Counted::new(b));
+        let calls = 1000;
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                Mux::run(&b, Side::Answered, limits, None, |mux| {
+                    let echo = accepted(mux);
+                    while let Some(call) = echo.stream.receive(WAIT).unwrap() {
+                        echo.stream.send(&call).unwrap();
+                    }
+                });
+            });
+            Mux::run(&a, Side::Dialed, limits, None, |mux| {
+                let stream = mux.open("echo").unwrap();
+                for call in 0..calls {
+                    let message = [u8::try_from(call % 251).unwrap(); 1024];
+                    stream.send(&message).unwrap();
+                    assert_eq!(stream.receive(WAIT).unwrap().unwrap(), message);
+                }
+                stream.finish().unwrap();
+                assert_eq!(stream.receive(WAIT), Ok(None));
+            });
+        });
+        for side in [&a, &b] {
+            assert_eq!(side.sent(DATA), calls);
+            // 1000 KiB read each way is 31 whole half windows; the rest is a stream gone quiet for `CREDIT_GRACE`, which a loaded machine
+            // sees now and then between two calls. One a message would be 1000.
+            let credits = side.sent(CREDIT);
+            eprintln!("credit frames for {calls} calls: {credits}");
+            assert!((31..200).contains(&credits), "{credits} credit frames");
+        }
+    }
+
+    /// Runs `limits` at both ends, each sending `count` messages of `size` while it reads the other's, and checks that every
+    /// message arrives in order.
+    fn both_ways(dialed: Limits, answered: Limits, count: usize, size: usize) {
+        one_way_each(dialed, answered, [count, count], size);
+    }
+
+    /// As `both_ways`, with the dialed side sending `counts[0]` and the answered side `counts[1]`.
+    fn one_way_each(dialed: Limits, answered: Limits, counts: [usize; 2], size: usize) {
+        let talk = |stream: &Stream<'_, Wire>, sends: usize, reads: usize| {
+            thread::scope(|scope| {
+                scope.spawn(|| {
+                    for at in 0..sends {
+                        let message = vec![u8::try_from(at % 251).unwrap(); size];
+                        stream
+                            .send_timeout(&message, Some(Duration::from_secs(5)))
+                            .unwrap();
+                    }
+                    stream.finish().unwrap();
+                });
+                for at in 0..reads {
+                    let message = stream.receive(WAIT).unwrap().unwrap();
+                    assert_eq!(message, vec![u8::try_from(at % 251).unwrap(); size]);
+                }
+                assert_eq!(stream.receive(WAIT), Ok(None));
+            });
+        };
+        both_with(
+            dialed,
+            answered,
+            |mux| talk(&mux.open("talk").unwrap(), counts[0], counts[1]),
+            |mux| talk(&accepted(mux).stream, counts[1], counts[0]),
+        );
+    }
+
+    #[test]
+    fn a_window_of_one_message_never_leaves_a_waiting_reader_without_its_peers_data() {
+        let limits = Limits {
+            window: 8,
+            ..Limits::default()
+        };
+        both_ways(limits, limits, 500, 8);
+        // One byte: half of it is still one.
+        let tiny = Limits {
+            window: 1,
+            ..Limits::default()
+        };
+        both_ways(tiny, tiny, 200, 1);
+    }
+
+    #[test]
+    fn messages_larger_than_the_window_pass_one_at_a_time_both_ways() {
+        let limits = Limits {
+            window: 8,
+            max_frame: 16,
+            ..Limits::default()
+        };
+        both_ways(limits, limits, 200, 100);
+        both_ways(limits, limits, 50, 1000);
+    }
+
+    #[test]
+    fn a_peer_that_starts_streams_with_a_smaller_window_is_not_left_waiting_for_credit() {
+        let small = Limits {
+            window: 1024,
+            ..Limits::default()
+        };
+        let large = Limits {
+            window: 64 * 1024,
+            ..Limits::default()
+        };
+        // The larger side holds credit until half its own window is read, which is more than the smaller side ever had. (The other
+        // way round, a sender with more credit than its receiver's window breaks the stream, as it always has.)
+        one_way_each(small, large, [300, 0], 512);
+        one_way_each(large, small, [0, 300], 512);
+    }
+
+    /// The peer of a mux as it was built with credit given back for each message read: it reads at once, gives back what it read,
+    /// and sends only while its credit is above zero, as every earlier build does.
+    fn today(theirs: &Wire, window: u32, sends: &[usize], reads: usize) {
+        let mut credit = i64::from(window);
+        let mut held = 0_usize;
+        let mut partial = 0_usize;
+        let mut received = Vec::new();
+        let mut sending = sends.iter().copied().enumerate().peekable();
+        let until = Instant::now() + Duration::from_secs(10);
+        let mut stream = None;
+        while received.len() < reads || sending.peek().is_some() {
+            assert!(
+                Instant::now() < until,
+                "stalled: {} read, credit {credit}",
+                received.len()
+            );
+            if let (Some(id), Some(&(at, size))) = (stream, sending.peek())
+                && credit > 0
+            {
+                let body = vec![u8::try_from(at % 251).unwrap(); size];
+                theirs
+                    .out
+                    .send(Frame::Data { stream: id, body }.encode())
+                    .unwrap();
+                credit -= i64::try_from(size).unwrap();
+                sending.next();
+                continue;
+            }
+            let Ok(message) = theirs
+                .incoming
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_millis(20))
+            else {
+                continue;
+            };
+            match Frame::decode(&message).unwrap() {
+                Frame::Open { stream: id, .. } => stream = Some(id),
+                Frame::Credit { bytes, .. } => credit += i64::from(bytes),
+                Frame::More { body, .. } => {
+                    assert!(
+                        partial > 0 || held < window as usize,
+                        "a message began past the window"
+                    );
+                    partial += body.len();
+                }
+                Frame::Data { stream: id, body } => {
+                    assert!(
+                        partial > 0 || held < window as usize,
+                        "a message began past the window"
+                    );
+                    let size = partial + body.len();
+                    partial = 0;
+                    held += size;
+                    // Read at once, and every byte read given back.
+                    held -= size;
+                    received.push(size);
+                    let bytes = u32::try_from(size).unwrap();
+                    theirs
+                        .out
+                        .send(Frame::Credit { stream: id, bytes }.encode())
+                        .unwrap();
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        assert_eq!(received.len(), reads);
+    }
+
+    #[test]
+    fn a_peer_built_before_gets_and_gives_credit_as_it_did_both_ways_round() {
+        let limits = Limits {
+            window: 1024,
+            max_frame: 256,
+            ..Limits::default()
+        };
+        let sizes: Vec<usize> = (0..300).map(|at| [1, 300, 1024, 3000][at % 4]).collect();
+        let (ours, theirs) = wires();
+        thread::scope(|scope| {
+            scope.spawn(|| today(&theirs, limits.window, &sizes, sizes.len()));
+            Mux::run(&ours, Side::Dialed, limits, None, |mux| {
+                let stream = mux.open("today").unwrap();
+                thread::scope(|inner| {
+                    inner.spawn(|| {
+                        for (at, &size) in sizes.iter().enumerate() {
+                            let message = vec![u8::try_from(at % 251).unwrap(); size];
+                            stream
+                                .send_timeout(&message, Some(Duration::from_secs(5)))
+                                .unwrap();
+                        }
+                    });
+                    for (at, &size) in sizes.iter().enumerate() {
+                        let message = stream.receive(WAIT).unwrap().unwrap();
+                        assert_eq!(message, vec![u8::try_from(at % 251).unwrap(); size]);
+                    }
+                });
+            });
+        });
+    }
+
     /// Two ends in memory where each message takes `delay` to arrive, in order.
     struct SlowWire {
         out: Sender<(Instant, Vec<u8>)>,
@@ -2561,6 +2862,11 @@ mod tests {
         against(limits, &[open(1), data(1, 100)], |mux, theirs| {
             let incoming = accepted(mux);
             assert_eq!(incoming.stream.receive(WAIT).unwrap().unwrap().len(), 100);
+            // Under half the window read, the credit goes back once the reader waits on a quiet stream; no ping comes first.
+            assert_eq!(
+                incoming.stream.receive(Some(Duration::from_millis(50))),
+                Err(Failure::Timeout)
+            );
             assert_eq!(
                 told(theirs),
                 Frame::Credit {
