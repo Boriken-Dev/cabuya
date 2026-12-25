@@ -449,7 +449,11 @@ struct State {
 
 struct Shared {
     state: Mutex<State>,
+    /// What a stream's sends and receives wait on: data, credit, a finish, an end.
     changed: Condvar,
+    /// What `accept`, an open at the limit and the heartbeat wait on: an open, a stream closed here, the link's end, a stop. Apart
+    /// from `changed`, so a frame of data does not wake them.
+    events: Condvar,
     /// Held from choosing a stream id until its `OPEN` is sent, so opens leave in id order: a lower id after a higher one ends the
     /// peer's link. Only `open_with` takes it, and never while waiting on the state, so the reader is never held up by it.
     opening: Mutex<()>,
@@ -477,7 +481,13 @@ impl Shared {
             stream.ended.get_or_insert(StreamEnd::LinkLost(failure));
         }
         drop(state);
+        self.notify_all();
+    }
+
+    /// Wakes every waiter, on either condvar.
+    fn notify_all(&self) {
         self.changed.notify_all();
+        self.events.notify_all();
     }
 }
 
@@ -584,6 +594,7 @@ fn shared(side: Side, limits: Limits) -> Arc<Shared> {
             probing: false,
         }),
         changed: Condvar::new(),
+        events: Condvar::new(),
         opening: Mutex::new(()),
         limits,
         stop: AtomicBool::new(false),
@@ -597,7 +608,7 @@ fn stop(shared: &Shared) {
     let state = shared.lock();
     shared.stop.store(true, Ordering::SeqCst);
     drop(state);
-    shared.changed.notify_all();
+    shared.notify_all();
 }
 
 impl<C: Channel + 'static> Mux<'static, C> {
@@ -719,8 +730,7 @@ impl<'c, C: Channel> Mux<'c, C> {
                     break;
                 }
                 // Holding `opening`, so the opens behind this one keep their order.
-                state =
-                    wait(&self.shared.changed, state, Some(until)).ok_or(Failure::NoProgress)?;
+                state = wait(&self.shared.events, state, Some(until)).ok_or(Failure::NoProgress)?;
             }
             let stream = state.next_stream;
             state.next_stream = stream.checked_add(2).ok_or(Failure::NoProgress)?;
@@ -768,7 +778,7 @@ impl<'c, C: Channel> Mux<'c, C> {
             if state.ended {
                 return Ok(None);
             }
-            state = wait(&self.shared.changed, state, until).ok_or(Failure::Timeout)?;
+            state = wait(&self.shared.events, state, until).ok_or(Failure::Timeout)?;
         }
     }
 
@@ -862,7 +872,7 @@ fn beat<C: Channel>(channel: &C, shared: &Shared, heartbeat: Heartbeat) {
         {
             drop(
                 shared
-                    .changed
+                    .events
                     .wait_timeout(state, left)
                     .unwrap_or_else(PoisonError::into_inner),
             );
@@ -893,15 +903,14 @@ struct Reader<'a, 'c, C: Channel> {
 impl<C: Channel> Reader<'_, '_, C> {
     fn run(&self, first: Option<Vec<u8>>) {
         if let Some(message) = first
-            && !self.take(&message)
+            && !self.take(message)
         {
             return self.shared.lost(Failure::Protocol);
         }
         while !self.shared.stop.load(Ordering::SeqCst) {
             match self.channel.receive(Some(POLL)) {
                 Ok(Some(message)) => {
-                    self.shared.lock().last_heard = Instant::now();
-                    if !self.take(&message) {
+                    if !self.take(message) {
                         return self.shared.lost(Failure::Protocol);
                     }
                 }
@@ -949,19 +958,35 @@ impl<C: Channel> Reader<'_, '_, C> {
             stream.ended.get_or_insert(StreamEnd::PeerClosed);
         }
         drop(state);
-        self.shared.changed.notify_all();
+        self.shared.notify_all();
     }
 
     /// One frame. `false` for what breaks the link as a whole: a frame no peer may send. What one stream does wrong ends that
     /// stream only.
-    fn take(&self, message: &[u8]) -> bool {
-        let Some(frame) = Frame::decode(message) else {
-            return false;
+    fn take(&self, message: Vec<u8>) -> bool {
+        let frame = match message.first() {
+            // Data, by far the most frames, keeps the message's own buffer as its body: no copy.
+            Some(&kind @ (DATA | MORE)) if message.len() > HEADER => {
+                let stream = u32::from_le_bytes([message[1], message[2], message[3], message[4]]);
+                let mut body = message;
+                body.drain(..HEADER);
+                if kind == DATA {
+                    Frame::Data { stream, body }
+                } else {
+                    Frame::More { stream, body }
+                }
+            }
+            _ => match Frame::decode(&message) {
+                Some(frame) => frame,
+                None => return false,
+            },
         };
+        let opened = matches!(frame, Frame::Open { .. });
         let mut reply = None;
         let mut owed = Vec::new();
         let fine = {
             let mut state = self.shared.lock();
+            state.last_heard = Instant::now();
             let limits = &self.shared.limits;
             // The first data after a probe ended starts the next one, and counts from its own bytes.
             if limits.auto_window
@@ -985,7 +1010,7 @@ impl<C: Channel> Reader<'_, '_, C> {
                         &self.shared.limits,
                         &mut state,
                         stream,
-                        &body,
+                        body,
                         true,
                         &mut reply,
                     );
@@ -996,7 +1021,7 @@ impl<C: Channel> Reader<'_, '_, C> {
                         &self.shared.limits,
                         &mut state,
                         stream,
-                        &body,
+                        body,
                         false,
                         &mut reply,
                     );
@@ -1063,6 +1088,9 @@ impl<C: Channel> Reader<'_, '_, C> {
             }
         };
         self.shared.changed.notify_all();
+        if opened {
+            self.shared.events.notify_all();
+        }
         for frame in reply.into_iter().chain(owed) {
             let _ = control(self.channel, &frame);
         }
@@ -1121,7 +1149,7 @@ impl<C: Channel> Reader<'_, '_, C> {
         limits: &Limits,
         state: &mut State,
         stream: u32,
-        body: &[u8],
+        body: Vec<u8>,
         last: bool,
         reply: &mut Option<Frame>,
     ) {
@@ -1151,10 +1179,14 @@ impl<C: Channel> Reader<'_, '_, C> {
         }
         entry.held += body.len();
         entry.probe_bytes = entry.probe_bytes.saturating_add(body.len());
-        entry.partial.extend_from_slice(body);
-        if last {
-            let message = core::mem::take(&mut entry.partial);
-            entry.incoming.push_back(message);
+        if last && entry.partial.is_empty() {
+            entry.incoming.push_back(body);
+        } else {
+            entry.partial.extend_from_slice(&body);
+            if last {
+                let message = core::mem::take(&mut entry.partial);
+                entry.incoming.push_back(message);
+            }
         }
     }
 }
@@ -1409,7 +1441,7 @@ impl<C: Channel> Stream<'_, C> {
             told
         };
         // Before telling the other side, which on a full link can take as long as the link allows.
-        self.shared.changed.notify_all();
+        self.shared.notify_all();
         if tell_peer {
             let _ = control(
                 self.hold.channel(),
