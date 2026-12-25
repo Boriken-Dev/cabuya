@@ -29,11 +29,12 @@ pub fn Frame::encode(&self) -> Vec<u8>
 pub fn Frame::decode(bytes: &[u8]) -> Option<Frame>
 
 pub fn Mux::run<R>(channel: &C, side: Side, limits: Limits, first: Option<Vec<u8>>, body: impl FnOnce(&Mux<'c, C>) -> R) -> R
+pub fn Mux::start(channel: C, side: Side, limits: Limits, first: Option<Vec<u8>>) -> Mux<'static, C>   // owns the channel; C: 'static
 pub fn Mux::open(&self, protocol: &str) -> Result<Stream<'c, C>, Failure>
 pub fn Mux::open_with(&self, protocol: &str, metadata: &[u8]) -> Result<Stream<'c, C>, Failure>
 pub fn Mux::accept(&self, timeout: Option<Duration>) -> Result<Option<Incoming<'c, C>>, Failure>
 pub fn Mux::link_state(&self) -> LinkState
-impl Channel for Stream<'_, C>   // send, receive, close; closes on drop
+impl Channel for Stream<'_, C>   // send, send_timeout, receive, close; closes on drop
 pub enum StreamLife { Open, Draining, Gone }   // Draining: the peer closed in order, what it sent can still be read
 pub trait LinkStream: Channel { fn life(&self) -> StreamLife; fn finish(&self) -> Result<(), Failure>; fn finished_by_peer(&self) -> bool /* default false */; fn grant(&self, bytes: u32) -> Result<u32, Failure> /* default Err(Unsupported) */; fn close_with(&self, reason: CloseReason, text: &str); fn end(&self) -> Option<StreamEnd> /* default None */; fn closed_here(&self) -> Option<(CloseReason, String)> /* default None: what this side closed it with */; fn send_within(&self, message: &[u8], wait: Duration) -> Result<(), Failure> /* default send */; }   // what a service is given; implemented by Stream
 pub fn Stream::try_send(&self, message: &[u8]) -> Result<(), Failure>    // NoProgress at once when full, uncharged
@@ -45,8 +46,9 @@ pub fn Stream::grant(&self, bytes: u32) -> Result<u32, Failure>          // wide
 pub fn Stream::finished_by_peer(&self) -> bool                            // the peer sent `finish`; also on LinkStream (default false)
 ```
 
+- `Mux::start` is the same mux owning its channel: it reads on a thread of its own and answers at once with a `Mux<'static, C>`, whose streams are `Stream<'static, C>` and outlive the `Mux` (which only `open` and `accept` need). The mux and its streams share the link; when the last of them is dropped the reader and the heartbeat are stopped and joined and the channel is closed, so nothing keeps running. Over `Sealed::owning` that close sends the seal's close record, so the peer reads the link ended in order.
 - `Mux::run` reads the link for as long as `body` runs, on a thread of its own, and does not close the channel: when `body` returns it calls `Channel::wake` on it, which ends the reader's blocked `receive` at once on a channel that implements it (the default does nothing, and the reader then stops within its 100 ms poll); a wake the reader did not take is cancelled by `run` itself with `Channel::unwake` before it returns, so the caller's next `receive` does not answer an early `Failure::Timeout`. `first` is a message already read, as when `starts_mux` looked at it.
-- `Stream::send` waits up to `send_wait` for credit, then answers `Failure::NoProgress`, uncharged, so a caller may try again. A stream refused, superseded or revoked answers `Failure::Permission`, one that broke its bounds `Failure::Protocol`, and a lost link the link's own failure; `Stream::end` says which.
+- `Stream::send` waits up to `send_wait` for credit, then answers `Failure::NoProgress`, uncharged, so a caller may try again. `Channel::send_timeout(message, timeout)` waits up to `timeout` instead (`None`: as long as the stream lives), for credit and then for room on the link for the first part, and answers `Failure::Timeout`, uncharged and not sent, past it; a mux that has stopped answers at once. A stream refused, superseded or revoked answers `Failure::Permission`, one that broke its bounds `Failure::Protocol`, and a lost link the link's own failure; `Stream::end` says which.
 - `Mux::open_with` (and `open`) waits up to `open_wait` (default 250 ms; zero refuses at once) for a stream to end when this side already holds `max_streams`, or `max_per_protocol` of that protocol, then answers `Failure::NoProgress`. Rust only: Dart and JavaScript refuse at once. Opens keep their order while one waits.
 - `receive` answers `None` for a peer that called `finish` and for a stream or link closed in order alike. `finished_by_peer` tells them apart: `false` after a `None` means what arrived may be part of what the peer meant to send. In JavaScript it is `stream.finishedByPeer`, in Dart `MuxStream.finishedByPeer`.
 - Opens leave in id order whatever the thread count, and an open whose frame could not be sent leaves nothing in the stream table. In JavaScript and Dart `open` is one at a time for the same reason.
@@ -172,6 +174,7 @@ pub fn prove<M: coqui_peer::Method, C: Channel>(method: &M, channel: &C, limit: 
 pub fn prove_out<M: coqui_peer::Method, C: Channel>(method: &M, channel: &C, limit: Duration, session_message: usize) -> Result<Established<<M::Handshake as Handshake>::Output>, Error>
 pub struct Sealed<'a, C>;   // impl Channel
 pub fn Sealed::new(channel: &'a C, session: impl Into<Session>) -> Sealed<'a, C>   // a session of either method
+pub fn Sealed::owning(channel: C, session: impl Into<Session>) -> Sealed<'static, C>   // owns it; a drop sends no close record, `close` does and closes it
 pub const fn Sealed::method(&self) -> Method
 pub fn Sealed::with_check(self, allowed: impl Fn() -> bool + Send + Sync + 'a) -> Sealed<'a, C>   // a check that cannot tell must say no; a failed check answers `Permission` from `receive` once with the channel still open, so a mux tells each stream `Revoked`, and closes it on the next call
 pub const fn Sealed::with_check_every(self, recheck: Duration) -> Sealed<'a, C>                    // a second unless set
@@ -181,7 +184,7 @@ pub const fn Sealed::with_check_every(self, recheck: Duration) -> Sealed<'a, C> 
 
 An endpoint proves by one method, chosen when it is built: nothing on the wire names it and nothing negotiates it. A peer of the other method fails the handshake; the responder's `Error::OtherMethod` names both methods, from the shape of the first message (WebCrypto's is JSON, Noise's 32 bytes), and the side that connected sees only the connection end, as `Error::Channel`. A peer id is the hash of a key of one type, so only its own method proves it: store the method with the id, and never fall back on a failure.
 
-`create_identity` never replaces a file. `prove` answers and `prove_out` connects, within `limit`, refusing a message over 3072 bytes, and set the channel's limit to `session_message` (the established session's message limit, not the proof's own 3072-byte bound) before the proof's last message goes out: size it with `Method::record_length`. `Sealed::set_max_message(n)` sets the channel's to its method's `record_length(n)`. Under Noise that is the worst case at any key limit the sender runs: 19 bytes per part of 65,518 bytes, and 19 more per part for a change of key in front of it (9,766 at 16 MiB), since a receiver cannot know the sender's limit.
+`create_identity` never replaces a file. `prove` answers and `prove_out` connects, within `limit`, refusing a message over 3072 bytes, and set the channel's limit to `session_message` (the established session's message limit, not the proof's own 3072-byte bound) before the proof's last message goes out: size it with `Method::record_length`. `Sealed::set_max_message(n)` sets the channel's to its method's `record_length(n)`. `Sealed` passes `wake` and `unwake` to the channel beneath (a mux over it then closes without its 100 ms poll), and `send_timeout` waits up to its timeout for room for a record kept from before (`Failure::Timeout`: this message not taken); a message once sealed is kept, as with `send`. Under Noise that is the worst case at any key limit the sender runs: 19 bytes per part of 65,518 bytes, and 19 more per part for a change of key in front of it (9,766 at 16 MiB), since a receiver cannot know the sender's limit.
 
 ## `cabuya::pairing` (feature `sealed`)
 

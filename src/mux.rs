@@ -473,9 +473,54 @@ pub enum LinkState {
     Lost(Failure, SystemTime),
 }
 
+/// How a mux and its streams reach the channel: borrowed for [`Mux::run`], or a share of a link [`Mux::start`] owns.
+enum Hold<'c, C: Channel> {
+    Borrowed(&'c C),
+    Owned(Arc<Owned<C>>),
+}
+
+impl<C: Channel> Clone for Hold<'_, C> {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Borrowed(channel) => Self::Borrowed(channel),
+            Self::Owned(owned) => Self::Owned(Arc::clone(owned)),
+        }
+    }
+}
+
+impl<C: Channel> Hold<'_, C> {
+    fn channel(&self) -> &C {
+        match self {
+            Self::Borrowed(channel) => channel,
+            Self::Owned(owned) => &owned.channel,
+        }
+    }
+}
+
+/// A link [`Mux::start`] owns, shared by its mux and every stream of it. The last of them to go stops the link's threads and
+/// closes the channel.
+struct Owned<C: Channel> {
+    channel: Arc<C>,
+    shared: Arc<Shared>,
+    threads: Vec<thread::JoinHandle<()>>,
+}
+
+impl<C: Channel> Drop for Owned<C> {
+    fn drop(&mut self) {
+        stop(&self.shared);
+        // Closing ends a blocked `receive` on a channel that does not implement `wake`, so the join below does not wait for the
+        // reader's poll. No stream is left to send on it: each held a share of this.
+        self.channel.wake();
+        self.channel.close();
+        for thread in self.threads.drain(..) {
+            let _ = thread.join();
+        }
+    }
+}
+
 /// Channels inside one link.
 pub struct Mux<'c, C: Channel> {
-    channel: &'c C,
+    hold: Hold<'c, C>,
     shared: Arc<Shared>,
 }
 
@@ -503,9 +548,78 @@ impl<C: Channel> core::fmt::Debug for Incoming<'_, C> {
     }
 }
 
+fn shared(side: Side, limits: Limits) -> Arc<Shared> {
+    Arc::new(Shared {
+        state: Mutex::new(State {
+            streams: HashMap::new(),
+            pending: VecDeque::new(),
+            next_stream: if side == Side::Dialed { 1 } else { 2 },
+            peer_stream: 0,
+            link: None,
+            ended: false,
+            down_at: None,
+            opens_this_minute: 0,
+            minute_began: Instant::now(),
+            last_heard: Instant::now(),
+            probing: false,
+        }),
+        changed: Condvar::new(),
+        opening: Mutex::new(()),
+        limits,
+        stop: AtomicBool::new(false),
+        side,
+    })
+}
+
+/// Tells the reader, the heartbeat and every waiter that the mux has ended.
+fn stop(shared: &Shared) {
+    // Under the lock, so a waiter that has just read `stop` as false is already waiting when this notifies.
+    let state = shared.lock();
+    shared.stop.store(true, Ordering::SeqCst);
+    drop(state);
+    shared.changed.notify_all();
+}
+
+impl<C: Channel + 'static> Mux<'static, C> {
+    /// Starts a mux that owns `channel`, reading it on a thread of its own, and answers it at once. The mux and every stream of it
+    /// share the link: when the last of them is dropped, the reader (and the heartbeat) stop, are joined, and `channel` is closed,
+    /// so nothing is left running. A stream outlives the `Mux` it came from, which only `accept` and `open` need. `first` is as
+    /// for [`Mux::run`].
+    ///
+    /// The streams it gives are `Stream<'static, C>`, for a holder that cannot keep a borrow, such as one that hands a stream to
+    /// another thread for as long as it likes. [`Mux::run`] is the same mux over a borrowed channel that it leaves open.
+    #[must_use]
+    pub fn start(channel: C, side: Side, limits: Limits, first: Option<Vec<u8>>) -> Self {
+        let shared = shared(side, limits);
+        let channel = Arc::new(channel);
+        let mut threads = Vec::with_capacity(2);
+        let (reading, sharing) = (Arc::clone(&channel), Arc::clone(&shared));
+        threads.push(thread::spawn(move || {
+            Reader {
+                channel: &*reading,
+                shared: &sharing,
+            }
+            .run(first);
+        }));
+        if let Some(heartbeat) = limits.heartbeat {
+            let (beating, sharing) = (Arc::clone(&channel), Arc::clone(&shared));
+            threads.push(thread::spawn(move || beat(&*beating, &sharing, heartbeat)));
+        }
+        Mux {
+            hold: Hold::Owned(Arc::new(Owned {
+                channel,
+                shared: Arc::clone(&shared),
+                threads,
+            })),
+            shared,
+        }
+    }
+}
+
 impl<'c, C: Channel> Mux<'c, C> {
     /// Runs `body` with a mux over `channel`. The link is read for as long as `body` runs, and streams end when it returns.
-    /// `first`, if given, is a message already read from the channel, as when [`starts_mux`] looked at it.
+    /// `first`, if given, is a message already read from the channel, as when [`starts_mux`] looked at it. The channel is left
+    /// open; [`Mux::start`] is the mux that owns its channel.
     pub fn run<R>(
         channel: &'c C,
         side: Side,
@@ -513,28 +627,9 @@ impl<'c, C: Channel> Mux<'c, C> {
         first: Option<Vec<u8>>,
         body: impl FnOnce(&Mux<'c, C>) -> R,
     ) -> R {
-        let shared = Arc::new(Shared {
-            state: Mutex::new(State {
-                streams: HashMap::new(),
-                pending: VecDeque::new(),
-                next_stream: if side == Side::Dialed { 1 } else { 2 },
-                peer_stream: 0,
-                link: None,
-                ended: false,
-                down_at: None,
-                opens_this_minute: 0,
-                minute_began: Instant::now(),
-                last_heard: Instant::now(),
-                probing: false,
-            }),
-            changed: Condvar::new(),
-            opening: Mutex::new(()),
-            limits,
-            stop: AtomicBool::new(false),
-            side,
-        });
+        let shared = shared(side, limits);
         let mux = Mux {
-            channel,
+            hold: Hold::Borrowed(channel),
             shared: Arc::clone(&shared),
         };
         let result = thread::scope(|scope| {
@@ -615,7 +710,7 @@ impl<'c, C: Channel> Mux<'c, C> {
             stream
         };
         let sent = control(
-            self.channel,
+            self.hold.channel(),
             &Frame::Open {
                 stream,
                 protocol: protocol.to_owned(),
@@ -671,7 +766,7 @@ impl<'c, C: Channel> Mux<'c, C> {
     fn handle(&self, id: u32) -> Stream<'c, C> {
         Stream {
             id,
-            channel: self.channel,
+            hold: self.hold.clone(),
             shared: Arc::clone(&self.shared),
             closed: AtomicBool::new(false),
             closed_with: Mutex::new(None),
@@ -686,11 +781,7 @@ struct StopOnDrop<'a, C: Channel> {
 
 impl<C: Channel> Drop for StopOnDrop<'_, C> {
     fn drop(&mut self) {
-        // Under the lock, so a waiter that has just read `stop` as false is already waiting when this notifies.
-        let state = self.shared.lock();
-        self.shared.stop.store(true, Ordering::SeqCst);
-        drop(state);
-        self.shared.changed.notify_all();
+        stop(self.shared);
         // The reader may be blocked in `receive`: end that wait without closing the channel, which the caller reuses.
         self.channel.wake();
     }
@@ -1051,7 +1142,7 @@ impl<C: Channel> Reader<'_, '_, C> {
 /// One stream inside a link, as a [`Channel`] of its own.
 pub struct Stream<'c, C: Channel> {
     id: u32,
-    channel: &'c C,
+    hold: Hold<'c, C>,
     shared: Arc<Shared>,
     closed: AtomicBool,
     /// What this side closed it with, kept after the stream has left the table.
@@ -1172,7 +1263,12 @@ impl<C: Channel> LinkStream for Stream<'_, C> {
     }
 
     fn send_within(&self, message: &[u8], wait: Duration) -> Result<(), Failure> {
-        self.send_by(message, Some(Instant::now() + wait))
+        self.send_by(
+            message,
+            Wait::Until(Instant::now() + wait),
+            Failure::NoProgress,
+            false,
+        )
     }
 }
 
@@ -1231,7 +1327,7 @@ impl<C: Channel> Stream<'_, C> {
         };
         if more > 0 {
             control(
-                self.channel,
+                self.hold.channel(),
                 &Frame::Credit {
                     stream: self.id,
                     bytes: more,
@@ -1248,7 +1344,7 @@ impl<C: Channel> Stream<'_, C> {
     ///
     /// [`Failure::NoProgress`] when full, and otherwise as [`Channel::send`].
     pub fn try_send(&self, message: &[u8]) -> Result<(), Failure> {
-        self.send_by(message, None)
+        self.send_by(message, Wait::Now, Failure::NoProgress, false)
     }
 
     /// Says this side will send nothing more, and goes on reading: a request answered on the same stream. The peer's receive
@@ -1266,7 +1362,7 @@ impl<C: Channel> Stream<'_, C> {
             }
             entry.finished = true;
         }
-        control(self.channel, &Frame::Finish { stream: self.id })
+        control(self.hold.channel(), &Frame::Finish { stream: self.id })
     }
 
     /// Ends it from this side, saying why: refused, superseded or revoked, so the other side knows not to simply try again.
@@ -1296,7 +1392,7 @@ impl<C: Channel> Stream<'_, C> {
         self.shared.changed.notify_all();
         if tell_peer {
             let _ = control(
-                self.channel,
+                self.hold.channel(),
                 &Frame::Close {
                     stream: self.id,
                     reason,
@@ -1306,7 +1402,16 @@ impl<C: Channel> Stream<'_, C> {
         }
     }
 
-    fn send_by(&self, message: &[u8], until: Option<Instant>) -> Result<(), Failure> {
+    /// Sends one message. `until` bounds the wait for credit, and `late` is what a wait past it answers. A patient send also waits
+    /// out a full link until then for the message's first part, answering [`Failure::Timeout`] past it, where an impatient one
+    /// gives the message back at once.
+    fn send_by(
+        &self,
+        message: &[u8],
+        until: Wait,
+        late: Failure,
+        patient: bool,
+    ) -> Result<(), Failure> {
         if message.is_empty() || message.len() > self.shared.limits.max_message {
             return Err(Failure::Protocol);
         }
@@ -1323,32 +1428,29 @@ impl<C: Channel> Stream<'_, C> {
                 entry.credit -= i64::try_from(message.len()).unwrap_or(i64::MAX);
                 break;
             }
-            let Some(until) = until else {
-                return Err(Failure::NoProgress);
+            // A mux that has stopped reads nothing more, so no credit can come.
+            if self.shared.stop.load(Ordering::SeqCst) {
+                return Err(late);
+            }
+            state = match until {
+                Wait::Now => return Err(late),
+                Wait::Until(until) => wait(&self.shared.changed, state, Some(until)).ok_or(late)?,
+                Wait::Ever => wait(&self.shared.changed, state, None).ok_or(late)?,
             };
-            state = wait(&self.shared.changed, state, Some(until)).ok_or(Failure::NoProgress)?;
         }
         drop(state);
+        let channel = self.hold.channel();
         let max_frame = self.shared.limits.max_frame.max(1);
         let mut parts = message.chunks(max_frame).peekable();
         let mut first = true;
         while let Some(part) = parts.next() {
-            let frame = if parts.peek().is_some() {
-                Frame::More {
-                    stream: self.id,
-                    body: part.to_vec(),
-                }
-            } else {
-                Frame::Data {
-                    stream: self.id,
-                    body: part.to_vec(),
-                }
-            };
+            let kind = if parts.peek().is_some() { MORE } else { DATA };
+            let frame = part_frame(kind, self.id, part);
             // Only the first part can be taken back. Once a message has begun, the link has to take the rest or be lost.
-            let sent = if first {
-                self.channel.send(&frame.encode())
-            } else {
-                send_within(self.channel, &frame.encode(), PART_WAIT)
+            let sent = match (first, patient) {
+                (true, false) => channel.send(&frame),
+                (true, true) => offer(channel, &frame, until),
+                (false, _) => send_within(channel, &frame, PART_WAIT),
             };
             if let Err(failure) = sent {
                 if first && let Some(entry) = self.shared.lock().streams.get_mut(&self.id) {
@@ -1368,9 +1470,60 @@ impl<C: Channel> Stream<'_, C> {
     }
 }
 
+/// How long a send waits for credit.
+#[derive(Clone, Copy)]
+enum Wait {
+    Now,
+    Until(Instant),
+    Ever,
+}
+
+/// A `data` or `more` frame carrying `part`, built in one copy.
+fn part_frame(kind: u8, stream: u32, part: &[u8]) -> Vec<u8> {
+    let mut frame = Vec::with_capacity(HEADER + part.len());
+    frame.push(kind);
+    frame.extend_from_slice(&stream.to_le_bytes());
+    frame.extend_from_slice(part);
+    frame
+}
+
+/// Sends `frame` with the channel's own wait for room, and offers it again while the channel answers that it has none, until
+/// `until`: [`Failure::Timeout`] past it, the frame not sent.
+fn offer<C: Channel>(channel: &C, frame: &[u8], until: Wait) -> Result<(), Failure> {
+    loop {
+        let left = match until {
+            Wait::Now => Some(Duration::ZERO),
+            Wait::Until(until) => Some(until.saturating_duration_since(Instant::now())),
+            Wait::Ever => None,
+        };
+        match channel.send_timeout(frame, left) {
+            Err(Failure::NoProgress | Failure::Timeout)
+                if left.is_none_or(|left| !left.is_zero()) =>
+            {
+                // A channel without a wait of its own answers at once; this is its wait.
+                thread::sleep(Duration::from_millis(1));
+            }
+            Err(Failure::NoProgress) => return Err(Failure::Timeout),
+            other => return other,
+        }
+    }
+}
+
 impl<C: Channel> Channel for Stream<'_, C> {
     fn send(&self, message: &[u8]) -> Result<(), Failure> {
-        self.send_by(message, Some(Instant::now() + self.shared.limits.send_wait))
+        let until = Instant::now() + self.shared.limits.send_wait;
+        self.send_by(message, Wait::Until(until), Failure::NoProgress, false)
+    }
+
+    /// Waits up to `timeout` for credit, and for room on the link for the message's first part, rather than answering
+    /// [`Failure::NoProgress`] after [`Limits::send_wait`]; `None` waits for as long as the stream lives.
+    ///
+    /// # Errors
+    ///
+    /// [`Failure::Timeout`] when there was no room in time, the message not sent and nothing charged; otherwise as `send`.
+    fn send_timeout(&self, message: &[u8], timeout: Option<Duration>) -> Result<(), Failure> {
+        let until = timeout.map_or(Wait::Ever, |limit| Wait::Until(Instant::now() + limit));
+        self.send_by(message, until, Failure::Timeout, true)
     }
 
     fn receive(&self, timeout: Option<Duration>) -> Result<Option<Vec<u8>>, Failure> {
@@ -1384,7 +1537,7 @@ impl<C: Channel> Channel for Stream<'_, C> {
                 let bytes = u32::try_from(message.len()).unwrap_or(u32::MAX);
                 // Reading frees room, so this is where credit goes back. A link that has gone reports that on the next call.
                 let _ = control(
-                    self.channel,
+                    self.hold.channel(),
                     &Frame::Credit {
                         stream: self.id,
                         bytes,
@@ -1994,6 +2147,173 @@ mod tests {
                         }
                     }
                 }
+            });
+        });
+    }
+
+    /// A wire that records when it is closed and when it is dropped, for a mux that owns it.
+    struct Watched {
+        wire: Wire,
+        closed: Arc<AtomicBool>,
+        dropped: Arc<AtomicBool>,
+    }
+
+    impl Channel for Watched {
+        fn send(&self, message: &[u8]) -> Result<(), Failure> {
+            self.wire.send(message)
+        }
+
+        fn receive(&self, timeout: Option<Duration>) -> Result<Option<Vec<u8>>, Failure> {
+            self.wire.receive(timeout)
+        }
+
+        fn close(&self) {
+            self.closed.store(true, Ordering::SeqCst);
+        }
+    }
+
+    impl Drop for Watched {
+        fn drop(&mut self) {
+            self.dropped.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn an_owned_link_has_streams_that_outlive_its_mux_and_ends_when_the_last_goes() {
+        let (a, b) = wires();
+        let closed = Arc::new(AtomicBool::new(false));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let ours = Watched {
+            wire: a,
+            closed: Arc::clone(&closed),
+            dropped: Arc::clone(&dropped),
+        };
+        let answering = thread::spawn(move || {
+            Mux::run(&b, Side::Answered, Limits::default(), None, |mux| {
+                let echo = accepted(mux);
+                let heard = echo.stream.receive(WAIT).unwrap().unwrap();
+                echo.stream.send(&heard).unwrap();
+                // The other side's last owner closed the stream in order.
+                assert_eq!(echo.stream.receive(WAIT), Ok(None));
+                assert_eq!(echo.stream.end(), Some(StreamEnd::PeerClosed));
+            });
+        });
+        let mux = Mux::start(ours, Side::Dialed, Limits::default(), None);
+        let stream: Stream<'static, Watched> = mux.open("echo").unwrap();
+        drop(mux);
+        // Owned, so it goes to a thread that is not scoped to anything.
+        let stream = thread::spawn(move || {
+            stream.send(b"hello").unwrap();
+            assert_eq!(stream.receive(WAIT).unwrap().unwrap(), b"hello");
+            stream
+        })
+        .join()
+        .unwrap();
+        assert!(!closed.load(Ordering::SeqCst) && !dropped.load(Ordering::SeqCst));
+        drop(stream);
+        // The reader has been joined and let go of its share: nothing of the link is left.
+        assert!(closed.load(Ordering::SeqCst), "the channel was not closed");
+        assert!(dropped.load(Ordering::SeqCst), "the channel is still held");
+        answering.join().unwrap();
+    }
+
+    #[test]
+    fn an_owned_link_with_a_heartbeat_stops_both_its_threads() {
+        let (a, _b) = wires();
+        let dropped = Arc::new(AtomicBool::new(false));
+        let ours = Watched {
+            wire: a,
+            closed: Arc::new(AtomicBool::new(false)),
+            dropped: Arc::clone(&dropped),
+        };
+        let limits = Limits {
+            heartbeat: Some(Heartbeat::new(Duration::from_secs(60), 3)),
+            ..Limits::default()
+        };
+        let mux = Mux::start(ours, Side::Dialed, limits, None);
+        let at = Instant::now();
+        drop(mux);
+        assert!(dropped.load(Ordering::SeqCst));
+        // The heartbeat waits on what `stop` notifies, not out its interval; the reader's poll is the most it waits.
+        assert!(at.elapsed() < Duration::from_secs(1), "{:?}", at.elapsed());
+    }
+
+    #[test]
+    fn a_send_with_a_timeout_waits_for_credit_past_send_wait_and_one_that_gives_up_is_not_charged()
+    {
+        let limits = Limits {
+            window: 8,
+            send_wait: Duration::from_millis(20),
+            ..Limits::default()
+        };
+        both(
+            limits,
+            |mux| {
+                let stream = mux.open("x").unwrap();
+                stream.send(&[1; 8]).unwrap();
+                assert_eq!(stream.send(&[2; 8]), Err(Failure::NoProgress));
+                let at = Instant::now();
+                assert_eq!(
+                    stream.send_timeout(&[2; 8], Some(Duration::from_millis(60))),
+                    Err(Failure::Timeout)
+                );
+                assert!(at.elapsed() >= Duration::from_millis(55));
+                // Well past `send_wait`: the reader starts 300 ms after the open.
+                stream
+                    .send_timeout(&[3; 8], Some(Duration::from_secs(5)))
+                    .unwrap();
+                stream.send_timeout(&[4; 8], None).unwrap();
+                stream.finish().unwrap();
+                assert_eq!(stream.receive(WAIT), Ok(None));
+            },
+            |mux| {
+                let incoming = accepted(mux);
+                thread::sleep(Duration::from_millis(300));
+                for expected in [1, 3, 4] {
+                    assert_eq!(
+                        incoming.stream.receive(WAIT).unwrap().unwrap(),
+                        [expected; 8]
+                    );
+                }
+                assert_eq!(incoming.stream.receive(WAIT), Ok(None));
+                incoming.stream.finish().unwrap();
+                thread::sleep(Duration::from_millis(50));
+            },
+        );
+    }
+
+    #[test]
+    fn a_send_with_a_timeout_waits_out_a_full_link_and_sends_once() {
+        let (a, b) = wires();
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                Mux::run(&b, Side::Answered, Limits::default(), None, |mux| {
+                    let incoming = accepted(mux);
+                    for expected in [b"after", b"later"] {
+                        assert_eq!(&incoming.stream.receive(WAIT).unwrap().unwrap(), expected);
+                    }
+                    assert_eq!(incoming.stream.receive(WAIT), Ok(None));
+                });
+            });
+            Mux::run(&a, Side::Dialed, Limits::default(), None, |mux| {
+                let stream = mux.open("x").unwrap();
+                a.full.store(true, Ordering::SeqCst);
+                assert_eq!(
+                    stream.send_timeout(b"never", Some(Duration::from_millis(30))),
+                    Err(Failure::Timeout)
+                );
+                thread::scope(|inner| {
+                    inner.spawn(|| {
+                        thread::sleep(Duration::from_millis(100));
+                        a.full.store(false, Ordering::SeqCst);
+                    });
+                    stream
+                        .send_timeout(b"after", Some(Duration::from_secs(5)))
+                        .unwrap();
+                });
+                stream.send_timeout(b"later", None).unwrap();
+                stream.finish().unwrap();
+                thread::sleep(Duration::from_millis(50));
             });
         });
     }
