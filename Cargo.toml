@@ -30,7 +30,7 @@ coqui-peer = { git = "https://github.com/Boriken-Dev/coqui-peer", rev = "7749031
 coqui-builder = { git = "https://github.com/Boriken-Dev/coqui-builder", rev = "8b640c314b7a08abaf7e58c66c04c818b4f32ad9", optional = true }
 coqui-peer-webcrypto = { git = "https://github.com/Boriken-Dev/coqui-peer-webcrypto", rev = "aeddc23835da3946f52d6ffbbe243a6352bfac55", features = ["pin"], optional = true }
 # The Noise method, with `pin` for PIN pairing inside its session.
-coqui-peer-noise = { git = "https://github.com/Boriken-Dev/coqui-peer-noise", rev = "4e11bf82a001f3ee35748adac03d608be1c765fb", features = ["pin"], optional = true }
+coqui-peer-noise = { git = "https://github.com/Boriken-Dev/coqui-peer-noise", rev = "e28e723e9d31e3c7fd659c88511bf0211eb6e3b2", features = ["pin"], optional = true }
 # Ending a connection with a reset, which std cannot do.
 socket2 = { version = "0.6", optional = true }
 # Address networks and port ranges, for the targets a `tcp/1` grant may name by pattern.

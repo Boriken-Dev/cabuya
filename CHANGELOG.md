@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+
+- `coqui-peer-noise` is at revision e28e723: on ARM64 Windows a sealed link uses the processor's AES instructions, through Windows' own AES-GCM. Nothing on the wire changes.
+
 ### Fixed
 
 - The `max_message` parameter of `prove`, `prove_out` and `answer` is now `session_message`: it limits the messages of the established session, not the proof's own frames, which `MAX_PROOF_MESSAGE` bounds.
