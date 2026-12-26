@@ -24,7 +24,7 @@ forward = ["dep:socket2", "dep:coqui-net-acl"]
 cli = ["sealed", "forward", "dep:clap"]
 
 [dependencies]
-coqui-transport = { git = "https://github.com/Boriken-Dev/coqui-transport", rev = "0474d3d1942c94d53f4ebf80f074faf66cb61c12", default-features = false }
+coqui-transport = { git = "https://github.com/Boriken-Dev/coqui-transport", rev = "c4b765e7b0d25729781a3318bfe607b160d3d697", default-features = false }
 serde_json = "1"
 coqui-peer = { git = "https://github.com/Boriken-Dev/coqui-peer", rev = "77490317988a2e90b72f3a877e321f16a7f6271b", optional = true }
 coqui-builder = { git = "https://github.com/Boriken-Dev/coqui-builder", rev = "8b640c314b7a08abaf7e58c66c04c818b4f32ad9", optional = true }
