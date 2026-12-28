@@ -8,7 +8,7 @@ Header-file-style reference for the `cabuya` crate: every public item with its s
 | `forward` | `forward`; `socket2`, `coqui-net-acl` | no |
 | `cli` | the `cabuya` program (`sealed`, `forward`, `clap`); no library item | no |
 
-MSRV Rust 1.89. Version `0.0.0-alpha.0`, not published. A default build depends on `coqui-transport` (by revision, no default features; its `Channel` and `Failure` are what every link and stream is generic over) and `serde_json`. Nothing is re-exported at the root but `Error`; the public modules are `mux`, `link` and `peers`, with `auth` and `pairing` under `sealed` and `forward` under `forward`. No `unsafe` code.
+MSRV Rust 1.89. Version `0.0.0-alpha.0`, not published. A default build depends on `coqui-transport` (by revision, no default features; its `Channel` and `Failure` are what every link and stream is generic over) and `serde_json`. Nothing is re-exported at the root but `Error`; the public modules are `ask`, `mux`, `link` and `peers`, with `auth` and `pairing` under `sealed` and `forward` under `forward`. No `unsafe` code.
 
 ## `cabuya::mux`
 
@@ -36,13 +36,18 @@ pub fn Mux::accept(&self, timeout: Option<Duration>) -> Result<Option<Incoming<'
 pub fn Mux::poll_accept(&self, context: &mut Context<'_>) -> Poll<Result<Option<Incoming<'c, C>>, Failure>>   // accept for a task: std alone, no thread, no runtime
 pub async fn Mux::accept_async(&self) -> Result<Option<Incoming<'c, C>>, Failure>   // poll_accept as a future; no timeout of its own
 pub fn Mux::link_state(&self) -> LinkState
+pub struct EndSignal;                                // Clone, Debug; a stream's end, which a `finish` does not set
+EndSignal::wait(&self, timeout: Option<Duration>) -> bool          // blocks; false when the timeout passes first
+EndSignal::poll(&self, context: &mut Context<'_>) -> Poll<()>      // std alone; keeps the waker until the end
+EndSignal::wait_async(&self).await                                  // dropping it removes its waker
 impl Channel for Stream<'_, C>   // send, send_timeout, receive, close, wake, unwake, can_wake (true); closes on drop
 pub enum StreamLife { Open, Draining, Gone }   // Draining: the peer closed in order, what it sent can still be read
-pub trait LinkStream: Channel { fn life(&self) -> StreamLife; fn finish(&self) -> Result<(), Failure>; fn finished_by_peer(&self) -> bool /* default false */; fn grant(&self, bytes: u32) -> Result<u32, Failure> /* default Err(Unsupported) */; fn close_with(&self, reason: CloseReason, text: &str); fn end(&self) -> Option<StreamEnd> /* default None */; fn closed_here(&self) -> Option<(CloseReason, String)> /* default None: what this side closed it with */; fn send_within(&self, message: &[u8], wait: Duration) -> Result<(), Failure> /* default send */; }   // what a service is given; implemented by Stream
+pub trait LinkStream: Channel { fn life(&self) -> StreamLife; fn finish(&self) -> Result<(), Failure>; fn finished_by_peer(&self) -> bool /* default false */; fn grant(&self, bytes: u32) -> Result<u32, Failure> /* default Err(Unsupported) */; fn close_with(&self, reason: CloseReason, text: &str); fn end(&self) -> Option<StreamEnd> /* default None */; fn end_signal(&self) -> Result<EndSignal, Failure> /* default Err(Unsupported): cannot tell */; fn closed_here(&self) -> Option<(CloseReason, String)> /* default None: what this side closed it with */; fn send_within(&self, message: &[u8], wait: Duration) -> Result<(), Failure> /* default send */; }   // what a service is given; implemented by Stream
 pub fn Stream::try_send(&self, message: &[u8]) -> Result<(), Failure>    // NoProgress at once when full, uncharged
 pub fn Stream::finish(&self) -> Result<(), Failure>                      // sends nothing more, goes on reading; the peer's receive answers None
 pub fn Stream::close_with(&self, reason: CloseReason, text: &str)        // refused, superseded or revoked, saying why
 pub fn Stream::end(&self) -> Option<StreamEnd>
+pub fn Stream::end_signal(&self) -> EndSignal                           // set when the stream or link ends, or the mux stops; already set for a stream already over
 pub fn Stream::window(&self) -> u32                                       // what this side lets the peer have in flight: `Limits::window` at first
 pub fn Stream::grant(&self, bytes: u32) -> Result<u32, Failure>          // widens it by `bytes`, capped at the larger of `max_window` and `window`; one credit frame; answers the new window; the stream's end as Err once it has ended
 pub fn Stream::finished_by_peer(&self) -> bool                            // the peer sent `finish`; also on LinkStream (default false)
@@ -66,6 +71,44 @@ pub fn Stream::finished_by_peer(&self) -> bool                            // the
 - What one stream does wrong ends that stream. What no peer may send ends the link.
 - A channel whose `receive` answers `Failure::Permission` (what `Sealed::with_check` does) says its peer may no longer be on the link: the mux closes every stream still open with `CloseReason::Revoked` before the link is lost, so the peer reads `StreamEnd::Revoked` and not a lost link. The owner closes the channel afterwards.
 - A proof admits a peer to the link and grants no protocol. Deciding who may open what is the caller's: `accept`, then serve, or `close_with(CloseReason::Refused, why)`. `metadata` is kept nowhere, and is not a credential of the link's.
+
+## `cabuya::ask`
+
+One question and a finished answer over a stream. Nothing of it is on the wire: the rules are in `docs/link.md`, "One question, one answer".
+
+```rust
+pub struct Limits { pub max_question: usize /*1 MiB*/, pub max_part: usize /*1 MiB*/, pub max_answer: usize /*4 MiB*/, pub timeout: Duration /*30 s*/ }   // non_exhaustive, Default; Copy
+pub fn ask<'c, C: Channel>(mux: &Mux<'c, C>, protocol: &str, metadata: &[u8], question: &[u8], limits: Limits) -> Result<Answer<'c, C>, Error>   // opens, sends the question, finishes
+pub struct Answer<'c, C>;   // must_use; dropping it before the answer is whole closes the stream
+Answer::next_part(&mut self) -> Result<Option<Vec<u8>>, Error>   // Ok(None) only when the server's finish arrived; an error is answered again after
+Answer::read_all(self) -> Result<Vec<Vec<u8>>, Error>            // every remaining part, only of a whole answer
+pub struct Answerer<'s>;    // must_use; dropping it without finishing closes the stream, which the asker reads as cut short
+Answerer::read(stream: &'s dyn LinkStream, limits: Limits) -> Result<(Vec<u8>, Answerer<'s>), Error>   // the one question and its finish, under max_question and timeout; refuses on failure
+Answerer::send(&self, part: &[u8]) -> Result<(), Error>
+Answerer::finish(&mut self) -> Result<(), Error>                 // the answer is whole; closes the stream
+Answerer::refuse(&mut self, text: &str)                          // before or after parts
+Answerer::given_up(&self) -> bool                                // the stream ended before this side finished or refused: asker gone or link lost
+Answerer::wait_given_up(&self, timeout: Option<Duration>) -> Result<bool, Failure>       // false on the timeout or once finished
+Answerer::poll_given_up(&self, context: &mut Context<'_>) -> Poll<Result<bool, Failure>>
+Answerer::given_up_async(&self).await -> Result<bool, Failure>
+pub enum Limit { Question(usize), Part(usize), Answer(usize), Time(Duration) }           // non_exhaustive: which one, and its maximum
+pub enum Error { Rejected(StreamEnd), CutShort(Option<StreamEnd>), Limit(Limit), BadQuestion, Channel(Failure) }   // non_exhaustive, Display, Error; Rejected is Refused, Superseded or Revoked, with the peer's words
+```
+
+- The words in `Error::Rejected` are the peer's: untrusted text.
+- The question and each part are one mux message: never empty, at most `mux::Limits::max_message`. A send of an empty one is `Error::Channel(Failure::Protocol)`.
+- The asker's time runs from the stream's opening to reading the end. There is no thread of its own: it is checked while the question is sent and at each read, so an `Answer` nobody reads stays open until it is read or dropped. A limit passed closes the stream.
+- `Answerer::send` waits `mux::Limits::send_wait` for credit, as `Stream::send` does, then fails with `Error::Channel(Failure::NoProgress)`.
+- The `wait_given_up` family answers `Failure::Unsupported` over a `LinkStream` that cannot tell (the trait's default `end_signal`).
+- One asker message, no reconnect, no retry, bodies are bytes.
+
+```rust
+let parts = ask(&mux, "echo/1", b"", b"hello", Limits::default())?.read_all()?;
+// In a `link` handler, given `stream: &dyn LinkStream`:
+let (question, mut reply) = Answerer::read(stream, Limits::default())?;
+reply.send(&question)?;
+reply.finish()?;
+```
 
 ## `cabuya::link`
 

@@ -13,6 +13,9 @@ use std::time::{Duration, Instant, SystemTime};
 
 use coqui_transport::{Channel, Failure};
 
+mod end_signal;
+pub use end_signal::EndSignal;
+
 /// One frame's kind, the first byte of a message on the link.
 const OPEN: u8 = 0;
 const DATA: u8 = 1;
@@ -400,6 +403,7 @@ struct StreamState {
     peer_finished: bool,
     finished: bool,
     ended: Option<StreamEnd>,
+    end_signal: Option<EndSignal>,
     /// A [`Channel::wake`] of the stream that no `receive` has spent.
     woken: bool,
 }
@@ -419,6 +423,7 @@ impl StreamState {
             peer_finished: false,
             finished: false,
             ended: None,
+            end_signal: None,
             woken: false,
         }
     }
@@ -518,9 +523,21 @@ impl Shared {
         for stream in state.streams.values_mut() {
             stream.ended.get_or_insert(StreamEnd::LinkLost(failure));
         }
+        self.wake_link_end(state);
+        self.wake_acceptors();
+    }
+
+    fn wake_link_end(&self, mut state: MutexGuard<'_, State>) {
+        let signals: Vec<_> = state
+            .streams
+            .values_mut()
+            .filter_map(|stream| stream.end_signal.take())
+            .collect();
         drop(state);
         self.notify_all();
-        self.wake_acceptors();
+        for signal in signals {
+            signal.set();
+        }
     }
 
     /// Wakes every task waiting for a stream to accept. Outside the lock: a waker may run anything, a poll included.
@@ -656,8 +673,7 @@ fn stop(shared: &Shared) {
     // Under the lock, so a waiter that has just read `stop` as false is already waiting when this notifies.
     let state = shared.lock();
     shared.stop.store(true, Ordering::SeqCst);
-    drop(state);
-    shared.notify_all();
+    shared.wake_link_end(state);
 }
 
 impl<C: Channel + 'static> Mux<'static, C> {
@@ -1092,8 +1108,7 @@ impl<C: Channel> Reader<'_, '_, C> {
         for stream in state.streams.values_mut() {
             stream.ended.get_or_insert(StreamEnd::PeerClosed);
         }
-        drop(state);
-        self.shared.notify_all();
+        self.shared.wake_link_end(state);
         self.shared.wake_acceptors();
     }
 
@@ -1118,8 +1133,17 @@ impl<C: Channel> Reader<'_, '_, C> {
             },
         };
         let opened = matches!(frame, Frame::Open { .. });
+        // The stream this frame may end, whose end signal is then set.
+        let touched = match &frame {
+            Frame::Data { stream, .. }
+            | Frame::More { stream, .. }
+            | Frame::Finish { stream }
+            | Frame::Close { stream, .. } => Some(*stream),
+            _ => None,
+        };
         let mut reply = None;
         let mut owed = Vec::new();
+        let ended;
         let fine = {
             let mut state = self.shared.lock();
             state.last_heard = Instant::now();
@@ -1135,7 +1159,7 @@ impl<C: Channel> Reader<'_, '_, C> {
                 }
                 owed.push(Frame::Ping);
             }
-            match frame {
+            let fine = match frame {
                 Frame::Open {
                     stream,
                     protocol,
@@ -1173,8 +1197,14 @@ impl<C: Channel> Reader<'_, '_, C> {
                     true
                 }
                 Frame::Finish { stream } => {
-                    if let Some(entry) = state.streams.get_mut(&stream) {
-                        entry.peer_finished = true;
+                    if let Some(entry) = state.streams.get_mut(&stream)
+                        && entry.ended.is_none()
+                    {
+                        if entry.partial.is_empty() {
+                            entry.peer_finished = true;
+                        } else {
+                            Self::break_stream(entry, stream, &mut reply);
+                        }
                     }
                     true
                 }
@@ -1221,9 +1251,17 @@ impl<C: Channel> Reader<'_, '_, C> {
                     }
                     true
                 }
-            }
+            };
+            ended = touched
+                .and_then(|stream| state.streams.get_mut(&stream))
+                .filter(|entry| entry.ended.is_some())
+                .and_then(|entry| entry.end_signal.take());
+            fine
         };
         self.shared.changed.notify_all();
+        if let Some(signal) = ended {
+            signal.set();
+        }
         if opened {
             self.shared.events.notify_all();
             self.shared.wake_acceptors();
@@ -1312,15 +1350,7 @@ impl<C: Channel> Reader<'_, '_, C> {
         let starting = entry.partial.is_empty();
         let whole = entry.partial.len().saturating_add(body.len());
         if whole > limits.max_message || (starting && entry.held >= window) || entry.peer_finished {
-            entry.ended = Some(StreamEnd::Broken);
-            entry.incoming.clear();
-            entry.partial = Vec::new();
-            entry.held = 0;
-            *reply = Some(Frame::Close {
-                stream,
-                reason: CloseReason::Broken,
-                text: String::new(),
-            });
+            Self::break_stream(entry, stream, reply);
             return;
         }
         entry.held += body.len();
@@ -1334,6 +1364,18 @@ impl<C: Channel> Reader<'_, '_, C> {
                 entry.incoming.push_back(message);
             }
         }
+    }
+
+    fn break_stream(entry: &mut StreamState, stream: u32, reply: &mut Option<Frame>) {
+        entry.ended = Some(StreamEnd::Broken);
+        entry.incoming.clear();
+        entry.partial = Vec::new();
+        entry.held = 0;
+        *reply = Some(Frame::Close {
+            stream,
+            reason: CloseReason::Broken,
+            text: String::new(),
+        });
     }
 }
 
@@ -1399,6 +1441,15 @@ pub trait LinkStream: Channel {
         None
     }
 
+    /// See [`Stream::end_signal`].
+    ///
+    /// # Errors
+    ///
+    /// [`Failure::Unsupported`] unless the carrier can notify when the stream ends.
+    fn end_signal(&self) -> Result<EndSignal, Failure> {
+        Err(Failure::Unsupported)
+    }
+
     /// What this side closed the stream with, once it has: the reason and the text as the peer reads them. A carrier that does not
     /// keep it answers `None`, which is what this says unless it is overridden.
     fn closed_here(&self) -> Option<(CloseReason, String)> {
@@ -1428,6 +1479,8 @@ impl<C: Channel> LinkStream for Stream<'_, C> {
             .get(&self.id)
             .map(|entry| entry.ended.as_ref())
         {
+            // A mux that has stopped reads nothing more, so nothing further can reach an open stream.
+            Some(None) if self.shared.stop.load(Ordering::SeqCst) => StreamLife::Gone,
             Some(None) => StreamLife::Open,
             Some(Some(StreamEnd::PeerClosed)) => StreamLife::Draining,
             _ => StreamLife::Gone,
@@ -1451,6 +1504,10 @@ impl<C: Channel> LinkStream for Stream<'_, C> {
 
     fn end(&self) -> Option<StreamEnd> {
         Stream::end(self)
+    }
+
+    fn end_signal(&self) -> Result<EndSignal, Failure> {
+        Ok(Stream::end_signal(self))
     }
 
     fn closed_here(&self) -> Option<(CloseReason, String)> {
@@ -1479,6 +1536,22 @@ impl<C: Channel> Stream<'_, C> {
             .streams
             .get(&self.id)
             .and_then(|entry| entry.ended.clone())
+    }
+
+    /// Notifies when the stream or link ends. The signal shares no thread with the reader.
+    #[must_use]
+    pub fn end_signal(&self) -> EndSignal {
+        let mut state = self.shared.lock();
+        if !self.shared.stop.load(Ordering::SeqCst)
+            && let Some(entry) = state.streams.get_mut(&self.id)
+            && entry.ended.is_none()
+        {
+            return entry
+                .end_signal
+                .get_or_insert_with(|| EndSignal::new(false))
+                .clone();
+        }
+        EndSignal::new(true)
     }
 
     /// Whether the peer said it was done sending with [`Stream::finish`]. A receive answers `None` both for that and for a stream
@@ -1552,6 +1625,20 @@ impl<C: Channel> Stream<'_, C> {
     ///
     /// The link's own failure.
     pub fn finish(&self) -> Result<(), Failure> {
+        self.mark_finished()?;
+        control(self.hold.channel(), &Frame::Finish { stream: self.id })
+    }
+
+    pub(crate) fn send_question(&self, message: &[u8], until: Instant) -> Result<(), Failure> {
+        self.send_by(message, Wait::Question(until), Failure::Timeout, true)?;
+        self.mark_finished()?;
+        self.offer(
+            &Frame::Finish { stream: self.id }.encode(),
+            Wait::Question(until),
+        )
+    }
+
+    fn mark_finished(&self) -> Result<(), Failure> {
         {
             let mut state = self.shared.lock();
             let entry = state.streams.get_mut(&self.id).ok_or(Failure::Protocol)?;
@@ -1560,7 +1647,7 @@ impl<C: Channel> Stream<'_, C> {
             }
             entry.finished = true;
         }
-        control(self.hold.channel(), &Frame::Finish { stream: self.id })
+        Ok(())
     }
 
     /// Ends it from this side, saying why: refused, superseded or revoked, so the other side knows not to simply try again.
@@ -1577,17 +1664,7 @@ impl<C: Channel> Stream<'_, C> {
             .closed_with
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Some((reason, text[..end].to_owned()));
-        let tell_peer = {
-            let mut state = self.shared.lock();
-            let told = state
-                .streams
-                .get(&self.id)
-                .is_some_and(|entry| entry.ended.is_none());
-            state.streams.remove(&self.id);
-            told
-        };
-        // Before telling the other side, which on a full link can take as long as the link allows.
-        self.shared.notify_all();
+        let tell_peer = self.remove();
         if tell_peer {
             let _ = control(
                 self.hold.channel(),
@@ -1598,6 +1675,22 @@ impl<C: Channel> Stream<'_, C> {
                 },
             );
         }
+    }
+
+    pub(crate) fn release(&self) {
+        if !self.closed.swap(true, Ordering::SeqCst) {
+            self.remove();
+        }
+    }
+
+    fn remove(&self) -> bool {
+        let entry = self.shared.lock().streams.remove(&self.id);
+        self.shared.notify_all();
+        let Some(entry) = entry else { return false };
+        if let Some(signal) = entry.end_signal {
+            signal.set();
+        }
+        entry.ended.is_none()
     }
 
     /// Sends one message. `until` bounds the wait for credit, and `late` is what a wait past it answers. A patient send also waits
@@ -1632,7 +1725,9 @@ impl<C: Channel> Stream<'_, C> {
             }
             state = match until {
                 Wait::Now => return Err(late),
-                Wait::Until(until) => wait(&self.shared.changed, state, Some(until)).ok_or(late)?,
+                Wait::Until(until) | Wait::Question(until) => {
+                    wait(&self.shared.changed, state, Some(until)).ok_or(late)?
+                }
                 Wait::Ever => wait(&self.shared.changed, state, None).ok_or(late)?,
             };
         }
@@ -1648,6 +1743,7 @@ impl<C: Channel> Stream<'_, C> {
             let sent = match (first, patient) {
                 (true, false) => channel.send(&frame),
                 (true, true) => self.offer(&frame, until),
+                (false, _) if matches!(until, Wait::Question(_)) => self.offer(&frame, until),
                 (false, _) => send_within(channel, &frame, PART_WAIT),
             };
             if let Err(failure) = sent {
@@ -1657,7 +1753,7 @@ impl<C: Channel> Stream<'_, C> {
                         .credit
                         .saturating_add(i64::try_from(message.len()).unwrap_or(i64::MAX));
                 }
-                if !first {
+                if !first && !(matches!(until, Wait::Question(_)) && failure == Failure::Timeout) {
                     self.shared.lost(failure);
                 }
                 return Err(failure);
@@ -1674,7 +1770,9 @@ impl<C: Channel> Stream<'_, C> {
         loop {
             let left = match until {
                 Wait::Now => Duration::ZERO,
-                Wait::Until(until) => until.saturating_duration_since(Instant::now()),
+                Wait::Until(until) | Wait::Question(until) => {
+                    until.saturating_duration_since(Instant::now())
+                }
                 Wait::Ever => POLL,
             };
             match channel.send_timeout(frame, Some(left.min(POLL))) {
@@ -1703,6 +1801,7 @@ impl<C: Channel> Stream<'_, C> {
 enum Wait {
     Now,
     Until(Instant),
+    Question(Instant),
     Ever,
 }
 
