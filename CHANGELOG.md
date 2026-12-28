@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- `Mux::open` and `open_with` answer `Failure::PathLost` once the peer has ended the link. They opened a stream that nothing could end, whose `receive` waited out its whole timeout.
 - An idle link wakes nobody. The reader of a `Mux` waits without limit on a channel that says it can be woken (`Channel::can_wake`), where it came back every 100 ms; it still does on one that cannot. `link::serve` waits for the peer alone while no stream runs, where it looked up every 100 ms.
 - `Sealed::receive` asks its `with_check` while it waits, however long its timeout, and delivers a record that a send had to keep after the wait began, without its caller seeing a timeout for it. It stays asleep otherwise.
 - A peer that keeps to the limits is no longer refused with `over a limit` when it opens a stream right after closing one that this side's handler still holds: up to `Limits::max_ended` (default 32; `maxEnded` in Dart and JavaScript) ended streams are held beyond `max_streams` and `max_per_protocol`. The bound stays, and the wire is unchanged.

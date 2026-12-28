@@ -751,7 +751,8 @@ impl<'c, C: Channel> Mux<'c, C> {
     /// # Errors
     ///
     /// [`Failure::Protocol`] for a malformed token or too much metadata, [`Failure::NoProgress`] when no stream ended within
-    /// `open_wait` of this side holding as many as it allows, and the link's own failure.
+    /// `open_wait` of this side holding as many as it allows, [`Failure::PathLost`] once the peer has ended the link, and the
+    /// link's own failure.
     pub fn open_with(&self, protocol: &str, metadata: &[u8]) -> Result<Stream<'c, C>, Failure> {
         let limits = &self.shared.limits;
         if !valid_protocol(protocol) || metadata.len() > limits.max_metadata {
@@ -769,6 +770,10 @@ impl<'c, C: Channel> Mux<'c, C> {
             loop {
                 if let Some(failure) = state.link {
                     return Err(failure);
+                }
+                // Nothing reads a link its peer has ended, so a stream opened on it would never be told of its end.
+                if state.ended {
+                    return Err(Failure::PathLost);
                 }
                 let same = state
                     .streams
@@ -3516,6 +3521,31 @@ mod tests {
         }
 
         fn close(&self) {}
+    }
+
+    #[test]
+    fn a_stream_is_not_opened_on_a_link_its_peer_has_ended() {
+        let (ours, theirs) = wires();
+        // The peer ends its sending and still takes what is sent, as a tunnel's far end does.
+        let Wire {
+            out,
+            incoming: _hears,
+            ..
+        } = theirs;
+        Mux::run(&ours, Side::Dialed, Limits::default(), None, |mux| {
+            drop(out);
+            let until = Instant::now() + Duration::from_secs(10);
+            while mux.link_state() == LinkState::Up {
+                assert!(Instant::now() < until, "the link did not end");
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(mux.link_state(), LinkState::Closed);
+            let asked = Instant::now();
+            let heard = mux
+                .open("echo")
+                .and_then(|stream| stream.receive(Some(Duration::from_secs(3))));
+            assert_eq!(heard, Err(Failure::PathLost), "after {:?}", asked.elapsed());
+        });
     }
 
     #[test]
