@@ -55,7 +55,7 @@ Either side may open a stream, whoever connected. The other either serves it or 
 
 A message may be cut into `more` frames and a last `data`, 64 KiB each by default, so a long one cannot hold other streams up for as long as it takes, and an interrupt passes between two parts of someone else's message. The parts of one message arrive in order, and only a whole message is delivered.
 
-`finish` is half a close: a request answered on the same stream sends it after the request. The peer's reader then sees the end after what was sent, which tells a finished message from a truncated one, and it may go on answering. `data` after `finish` breaks the stream. `close` ends both directions.
+`finish` is half a close: a request answered on the same stream sends it after the request. The peer's reader then sees the end after what was sent, which tells a finished message from a truncated one, and it may go on answering. `data` or `more` after `finish` breaks the stream, and so does a `finish` in the middle of a message, after a `more` and before its `data`. `close` ends both directions.
 
 A reader gets the same end of stream from a peer that sent `finish` and from a stream or link closed in order with no `finish`, so an implementation exposes whether `finish` arrived (`finished_by_peer`, `finishedByPeer`). A protocol that needs the whole of a message tells them apart: a close without `finish` may have cut the message short.
 
@@ -82,6 +82,38 @@ Any admitted peer may open `link/1`. The other side answers with one JSON messag
 `offers` is what this peer may open there now, which is authoritative where a DNS-SD record's `offers` is only a hint. `instance` is random per process, so a peer seeing a different one after a drop knows the other side restarted and lost what it held, as against a blip. `window` and `max_frame` are that side's initial window and largest frame, so a host can report a difference (see Flow control); an older peer leaves them out.
 
 A key is one entry in one store, so a new capability is a grant on that entry and never another pairing. Each open is decided against the grants, and each running stream again at an interval the host sets. A grant taken away ends its stream with `revoked`. A store that cannot be read refuses, so nothing fails open.
+
+## One question, one answer
+
+A call is a way of using one stream. It adds no frame and no mark in a message, so a peer that does the steps below by hand talks to one that uses a library's call layer (`cabuya::ask`, `cabuya/ask` in JavaScript, `ask` and `answer` in Dart). Every message on a stream is at least one byte, so the question and each part of an answer are too.
+
+The **asker**:
+
+1. opens a stream, with the protocol token and metadata as usual;
+2. sends the question as one message, then `finish`, and sends no other message;
+3. reads the answer: any number of messages, none included.
+
+The **answering side**:
+
+1. reads one message and then the asker's `finish`. No message, a second message or an end before the `finish` is no question. It limits the question's size and the time it waits for it, and refuses one past a limit;
+2. sends the parts of the answer;
+3. sends `finish`, then `close` with `done`. To refuse, before any part or after some, it sends `close` with `refused` and words saying why, and no `finish`. A handler that gives up for any other reason closes without `finish`.
+
+**The answer is whole only once the answering side's `finish` has arrived**, after everything before it was read. Before that, every end is a failure:
+
+| What ends the stream first | What the asker reports |
+| --- | --- |
+| `close` with `refused`, `superseded` or `revoked` | rejected, with the reason and its words, which are the peer's and untrusted |
+| `close` with `done` or `broken` | cut short |
+| the link closes, in order or not | cut short |
+
+Parts read before a failure stay read. A link lost after the `finish` takes nothing from the answer, while a `close` with a reason that the asker meets before it has seen the end is still a rejection. An answer of no parts, finished, is a whole and empty one. An implementation must not let the plain way of reading an answer mistake a failure for its end: a `receive` that returns "no more" says so only when the `finish` arrived.
+
+**Limits.** The asker limits one part, the whole answer and the time from the question to the end, and closes the stream when one is passed. The defaults in every implementation are 1 MiB for a question, 1 MiB for a part, 4 MiB for an answer and 30 seconds.
+
+**Giving up.** The asker gives up by closing the stream (`close`, `done`). The answering side, which may be working and sending nothing, watches for the stream's end, not only for what it reads: after the asker's `finish`, a read reports the end of the asker's messages at once and says nothing of what happens later. A lost link counts as giving up. Once the answer is whole the asker sends nothing: the answering side's `close` ends the stream.
+
+Not part of a call: more than one message from the asker, going on after a lost link, and retrying.
 
 ## Joining two links
 

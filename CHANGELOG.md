@@ -17,8 +17,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Closing a `Mux` no longer waits up to 100 ms for its reader: the mux calls `Channel::wake` on the channel when it stops, which ends the reader's blocked `receive` at once and leaves the channel open for reuse. A channel that does not implement `wake` (the default does nothing) is still noticed within the reader's 100 ms poll.
 - Closing a `Mux` no longer waits up to 100 ms for its heartbeat: the heartbeat waits on the condition the close notifies. The heartbeat's interval and the wire are unchanged.
 
+### Changed
+
+- A `finish` in the middle of a message, after a `more` and before its `data`, breaks the stream (Rust, Dart and JavaScript), so a message that will never be completed is not followed by a clean end. No frame changes.
+- `LinkStream::life` answers `Gone` for an open stream whose `Mux` has stopped, since nothing further can reach it.
+- Dart and JavaScript stop sending the parts of a message once its stream has ended.
+
 ### Added
 
+- One question, one answer, in Rust (`cabuya::ask`), JavaScript (`cabuya/ask`) and Dart (`ask` and `answer` in `package:cabuya/cabuya.dart`): the asker opens a stream, sends one message and `finish`, and reads the answer part by part or all at once; the answer is whole only once the server's `finish` has arrived, so a lost link or a close without it is an error that says the answer was cut short, and a refusal carries the peer's words. Limits on the question, a part, the whole answer and the time; giving up closes the stream, and the answering side learns of it while it is still working. Nothing on the wire changes.
+- `mux::EndSignal`, `mux::Stream::end_signal` and `LinkStream::end_signal` (a default that answers `Unsupported`): notification of a stream's end, by a wait with a timeout, a poll or a future, which a `finish` does not end. JavaScript gains `stream.whenEnded`, Dart `MuxStream.whenEnded`.
 - `mux::Mux::poll_accept` and `Mux::accept_async`: `accept` for a task, on `std` alone. Any number of tasks and threads wait at once; a stream reaches one that takes it, the link's end reaches all, and a dropped future loses neither a stream nor a wake-up.
 - `Stream` and `link::Prefilled` implement `Channel::wake`, `unwake` and `can_wake`, and `Sealed` answers `can_wake` as the channel beneath, so a mux over any of them stops at once and does not poll.
 - `mux::Mux::start(channel, side, limits, first)`: a mux that owns its channel, reads it on a thread of its own, and gives `Mux<'static, C>` and `Stream<'static, C>`, so a stream can be kept or handed to any thread without a borrow. When the last of the mux and its streams is dropped, the reader and the heartbeat are stopped and joined and the channel is closed. `Mux::run` is unchanged.
