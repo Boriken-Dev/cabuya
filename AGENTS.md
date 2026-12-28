@@ -33,8 +33,10 @@ pub fn Mux::start(channel: C, side: Side, limits: Limits, first: Option<Vec<u8>>
 pub fn Mux::open(&self, protocol: &str) -> Result<Stream<'c, C>, Failure>
 pub fn Mux::open_with(&self, protocol: &str, metadata: &[u8]) -> Result<Stream<'c, C>, Failure>
 pub fn Mux::accept(&self, timeout: Option<Duration>) -> Result<Option<Incoming<'c, C>>, Failure>
+pub fn Mux::poll_accept(&self, context: &mut Context<'_>) -> Poll<Result<Option<Incoming<'c, C>>, Failure>>   // accept for a task: std alone, no thread, no runtime
+pub async fn Mux::accept_async(&self) -> Result<Option<Incoming<'c, C>>, Failure>   // poll_accept as a future; no timeout of its own
 pub fn Mux::link_state(&self) -> LinkState
-impl Channel for Stream<'_, C>   // send, send_timeout, receive, close; closes on drop
+impl Channel for Stream<'_, C>   // send, send_timeout, receive, close, wake, unwake, can_wake (true); closes on drop
 pub enum StreamLife { Open, Draining, Gone }   // Draining: the peer closed in order, what it sent can still be read
 pub trait LinkStream: Channel { fn life(&self) -> StreamLife; fn finish(&self) -> Result<(), Failure>; fn finished_by_peer(&self) -> bool /* default false */; fn grant(&self, bytes: u32) -> Result<u32, Failure> /* default Err(Unsupported) */; fn close_with(&self, reason: CloseReason, text: &str); fn end(&self) -> Option<StreamEnd> /* default None */; fn closed_here(&self) -> Option<(CloseReason, String)> /* default None: what this side closed it with */; fn send_within(&self, message: &[u8], wait: Duration) -> Result<(), Failure> /* default send */; }   // what a service is given; implemented by Stream
 pub fn Stream::try_send(&self, message: &[u8]) -> Result<(), Failure>    // NoProgress at once when full, uncharged
@@ -47,7 +49,10 @@ pub fn Stream::finished_by_peer(&self) -> bool                            // the
 ```
 
 - `Mux::start` is the same mux owning its channel: it reads on a thread of its own and answers at once with a `Mux<'static, C>`, whose streams are `Stream<'static, C>` and outlive the `Mux` (which only `open` and `accept` need). The mux and its streams share the link; when the last of them is dropped the reader and the heartbeat are stopped and joined and the channel is closed, so nothing keeps running. Over `Sealed::owning` that close sends the seal's close record, so the peer reads the link ended in order.
-- `Mux::run` reads the link for as long as `body` runs, on a thread of its own, and does not close the channel: when `body` returns it calls `Channel::wake` on it, which ends the reader's blocked `receive` at once on a channel that implements it (the default does nothing, and the reader then stops within its 100 ms poll); a wake the reader did not take is cancelled by `run` itself with `Channel::unwake` before it returns, so the caller's next `receive` does not answer an early `Failure::Timeout`. `first` is a message already read, as when `starts_mux` looked at it.
+- `Mux::run` reads the link for as long as `body` runs, on a thread of its own, and does not close the channel: when `body` returns it calls `Channel::wake` on it, which ends the reader's blocked `receive` at once on a channel whose `Channel::can_wake` is `true` (from any other the reader comes back every 100 ms to look, and stops then); a wake the reader did not take is cancelled by `run` itself with `Channel::unwake` before it returns, so the caller's next `receive` does not answer an early `Failure::Timeout`. `first` is a message already read, as when `starts_mux` looked at it.
+- An idle link wakes nobody: over a channel whose `can_wake` is `true` (`StreamChannel`, `MuxChannel`, the WebSocket and WebTransport channels, a `Stream`, and `Sealed`, `Prefilled` or a `Box` over one of them) the reader waits without limit. A heartbeat, a `Sealed::with_check` and, under `serve`, a running stream's recheck still wake at their own interval. A channel of the host's own implements `wake`, `unwake` and `can_wake` together, and a wrapper forwards all three; without them its reader polls ten times a second.
+- `Stream` as a `Channel` is woken by itself: `wake` ends a `receive` of that stream only, whatever carries the link, so a mux over a stream stops at once.
+- `poll_accept` and `accept_async` take streams beside each other and beside `accept`: every waiter is woken for each stream, one takes it, and the link's end reaches all. Dropping an `accept_async` loses neither a stream nor another waiter's wake-up. A waker given to `poll_accept` is kept until the next stream or the end, so a task that may stop waiting uses `accept_async`.
 - `Stream::send` waits up to `send_wait` for credit, then answers `Failure::NoProgress`, uncharged, so a caller may try again. `Channel::send_timeout(message, timeout)` waits up to `timeout` instead (`None`: as long as the stream lives), for credit and then for room on the link for the first part, and answers `Failure::Timeout`, uncharged and not sent, past it; a mux that has stopped answers at once. A stream refused, superseded or revoked answers `Failure::Permission`, one that broke its bounds `Failure::Protocol`, and a lost link the link's own failure; `Stream::end` says which.
 - `Mux::open_with` (and `open`) waits up to `open_wait` (default 250 ms; zero refuses at once) for a stream to end when this side already holds `max_streams`, or `max_per_protocol` of that protocol, then answers `Failure::NoProgress`. Rust only: Dart and JavaScript refuse at once. Opens keep their order while one waits.
 - A stream the peer has ended does not count against `max_streams` and `max_per_protocol` when the peer opens another, though this side still holds it, up to `max_ended` of them (default 32; `maxEnded` in Dart and JavaScript): the peer stopped counting it when it closed it. So a host may hold `max_streams + max_ended` handlers. Past that an open is refused `over a limit`, so a peer opening and closing in a loop is still bounded.
@@ -72,7 +77,7 @@ pub type Handler = Box<dyn Fn(&dyn LinkStream, &Accepted) + Send + Sync>;
 pub fn Services::with(self, protocol: &str, handler: Handler) -> Services   // Default
 pub fn Services::offers(&self, protocol: &str) -> bool
 pub fn Services::tokens(&self) -> impl Iterator<Item = &str>
-pub struct Options { pub limits: Limits, pub recheck: Duration }  // non_exhaustive, Default: a second
+pub struct Options { pub limits: Limits, pub recheck: Duration }  // non_exhaustive, Default: a second; at most every 10 ms
 pub type Admission = Box<dyn Fn(&PeerRecord, &[u8]) -> Result<(), &'static str> + Send + Sync>;   // asked at open and while running
 Services::with_admission(self, protocol: &str, handler: Handler, admission: Admission) -> Self
 pub fn serve_with<'c, C: Channel>(channel: &'c C, side: Side, options: Options, first: Option<Vec<u8>>, peer: &str, host: &Host<'_>, opener: impl FnOnce(&Mux<'c, C>) + Send)
@@ -81,7 +86,7 @@ pub struct Host<'a> { pub store: &'a dyn PeerStore, pub services: &'a Services, 
 pub fn serve<C: Channel>(channel: &C, side: Side, options: Options, first: Option<Vec<u8>>, peer: &str, host: &Host<'_>)
 pub struct Capabilities { pub instance: String, pub offers: Vec<String>, pub window: Option<u32>, pub max_frame: Option<usize> }  // non_exhaustive; window and max_frame are the other side's `Limits`, None from an older peer: a host reports a difference in `window`
 pub fn capabilities<C: Channel>(mux: &Mux<'_, C>, wait: Duration) -> Result<Capabilities, Failure>
-pub struct Prefilled<'a, C>;  // impl Channel; Prefilled::new(channel, first)
+pub struct Prefilled<'a, C>;  // impl Channel; Prefilled::new(channel, first); wake, unwake and can_wake are the channel's
 pub struct JoinOptions { pub poll: Duration, pub counts: Option<Arc<JoinCounts>>, pub idle: Option<Duration>, pub lasts: Option<Duration> }  // non_exhaustive, Default: poll 50 ms, the rest off
 pub struct JoinCounts;   // Default; a_to_b() and b_to_a(): bytes delivered so far, readable from any thread while the join runs
 pub struct Joined { pub a_to_b: u64, pub b_to_a: u64, pub end: JoinEnd }   // non_exhaustive
@@ -90,7 +95,7 @@ pub fn join(a: &dyn LinkStream, b: &dyn LinkStream) -> Joined
 pub fn join_with(a: &dyn LinkStream, b: &dyn LinkStream, options: &JoinOptions) -> Joined
 ```
 
-`serve` runs one handler thread per stream, so a slow service holds up nothing, up to `Limits::max_streams` and, for streams the peer has already closed, `Limits::max_ended` more. Every open is decided against `PeerStore::get`, and every running stream again each `recheck`. A store error refuses, so nothing fails open. A taken-away grant closes the stream with `CloseReason::Revoked`, whose reason reaches the peer first. Call it after the proof, and close `channel` yourself afterwards.
+`serve` runs one handler thread per stream, so a slow service holds up nothing, up to `Limits::max_streams` and, for streams the peer has already closed, `Limits::max_ended` more. Every open is decided against `PeerStore::get`, and every running stream again each `recheck`; with none running nothing is asked and the call only waits for the peer. A store error refuses, so nothing fails open. A taken-away grant closes the stream with `CloseReason::Revoked`, whose reason reaches the peer first. Call it after the proof, and close `channel` yourself afterwards.
 
 `join` is for a host that holds two links (a gateway): it moves what one stream's peer sends to the other's, message by message and both ways, on the calling thread and one scoped thread, and returns when both directions have stopped, with both streams closed.
 
@@ -179,14 +184,14 @@ pub fn Sealed::new(channel: &'a C, session: impl Into<Session>) -> Sealed<'a, C>
 pub fn Sealed::owning(channel: C, session: impl Into<Session>) -> Sealed<'static, C>   // owns it; a drop sends no close record, `close` does and closes it
 pub const fn Sealed::method(&self) -> Method
 pub fn Sealed::with_check(self, allowed: impl Fn() -> bool + Send + Sync + 'a) -> Sealed<'a, C>   // a check that cannot tell must say no; a failed check answers `Permission` from `receive` once with the channel still open, so a mux tells each stream `Revoked`, and closes it on the next call
-pub const fn Sealed::with_check_every(self, recheck: Duration) -> Sealed<'a, C>                    // a second unless set
+pub const fn Sealed::with_check_every(self, recheck: Duration) -> Sealed<'a, C>                    // a second unless set; a waiting receive asks at most every 20 ms
 ```
 
 `Trust::Asked` leaves the decision to the host, under either method: the closure runs once per handshake, only for a key whose proof held, and records nothing itself, so a host keeps its own accepted list and queues a proven stranger in the closure. `prove` passes `None` as the source.
 
 An endpoint proves by one method, chosen when it is built: nothing on the wire names it and nothing negotiates it. A peer of the other method fails the handshake; the responder's `Error::OtherMethod` names both methods, from the shape of the first message (WebCrypto's is JSON, Noise's 32 bytes), and the side that connected sees only the connection end, as `Error::Channel`. A peer id is the hash of a key of one type, so only its own method proves it: store the method with the id, and never fall back on a failure.
 
-`create_identity` never replaces a file. `prove` answers and `prove_out` connects, within `limit`, refusing a message over 3072 bytes, and set the channel's limit to `session_message` (the established session's message limit, not the proof's own 3072-byte bound) before the proof's last message goes out: size it with `Method::record_length`. `Sealed::set_max_message(n)` sets the channel's to its method's `record_length(n)`. `Sealed` passes `wake` and `unwake` to the channel beneath (a mux over it then closes without its 100 ms poll), and `send_timeout` waits up to its timeout for room for a record kept from before (`Failure::Timeout`: this message not taken); a message once sealed is kept, as with `send`. Under Noise that is the worst case at any key limit the sender runs: 19 bytes per part of 65,518 bytes, and 19 more per part for a change of key in front of it (9,766 at 16 MiB), since a receiver cannot know the sender's limit.
+`create_identity` never replaces a file. `prove` answers and `prove_out` connects, within `limit`, refusing a message over 3072 bytes, and set the channel's limit to `session_message` (the established session's message limit, not the proof's own 3072-byte bound) before the proof's last message goes out: size it with `Method::record_length`. `Sealed::set_max_message(n)` sets the channel's to its method's `record_length(n)`. `Sealed` passes `wake`, `unwake` and `can_wake` to the channel beneath (a mux over it then waits without limit and closes at once), and asks its check while a `receive` waits, whatever its timeout. A record kept while the reader sleeps wakes the channel beneath so that the reader delivers it, which no caller of `receive` sees; so wake the `Sealed`, not the channel under it, to end a `receive`. Its `send_timeout` waits up to its timeout for room for a record kept from before (`Failure::Timeout`: this message not taken); a message once sealed is kept, as with `send`. Under Noise that is the worst case at any key limit the sender runs: 19 bytes per part of 65,518 bytes, and 19 more per part for a change of key in front of it (9,766 at 16 MiB), since a receiver cannot know the sender's limit.
 
 ## `cabuya::pairing` (feature `sealed`)
 
