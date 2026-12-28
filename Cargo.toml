@@ -24,13 +24,13 @@ forward = ["dep:socket2", "dep:coqui-net-acl"]
 cli = ["sealed", "forward", "dep:clap"]
 
 [dependencies]
-coqui-transport = { git = "https://github.com/Boriken-Dev/coqui-transport", rev = "518f6b692f6e89fa2a22a6960c10b20984081a1f", default-features = false }
+coqui-transport = { git = "https://github.com/Boriken-Dev/coqui-transport", rev = "c8b3829786393f89f34b892d223a394d9af1e7d1", default-features = false }
 serde_json = "1"
-coqui-peer = { git = "https://github.com/Boriken-Dev/coqui-peer", rev = "0af42bb803bf8f8f3e1c3fa96be05e44f8436429", optional = true }
+coqui-peer = { git = "https://github.com/Boriken-Dev/coqui-peer", rev = "51447094f485bf2a715939d76c6d8c3d1cddaa9b", optional = true }
 coqui-builder = { git = "https://github.com/Boriken-Dev/coqui-builder", rev = "c51fa9448ba0ea33826528b3fdd27d0a22512c63", optional = true }
-coqui-peer-webcrypto = { git = "https://github.com/Boriken-Dev/coqui-peer-webcrypto", rev = "7c6b7456637f0f2963657a59bdc38a3d36997b6a", features = ["pin"], optional = true }
+coqui-peer-webcrypto = { git = "https://github.com/Boriken-Dev/coqui-peer-webcrypto", rev = "784cb5ea5227fc979df510c7befe47dd19ce33eb", features = ["pin"], optional = true }
 # The Noise method, with `pin` for PIN pairing inside its session.
-coqui-peer-noise = { git = "https://github.com/Boriken-Dev/coqui-peer-noise", rev = "56463706136373f8c05f91d165559f160dea037e", features = ["pin"], optional = true }
+coqui-peer-noise = { git = "https://github.com/Boriken-Dev/coqui-peer-noise", rev = "516fd5d6b3209f4b002acae4b97482f3d3435a4f", features = ["pin"], optional = true }
 # Ending a connection with a reset, which std cannot do.
 socket2 = { version = "0.6", optional = true }
 # Address networks and port ranges, for the targets a `tcp/1` grant may name by pattern.
@@ -58,7 +58,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 
 # One PeerId type across the graph needs one source.
 [patch.crates-io]
-coqui-peer = { git = "https://github.com/Boriken-Dev/coqui-peer", rev = "0af42bb803bf8f8f3e1c3fa96be05e44f8436429" }
+coqui-peer = { git = "https://github.com/Boriken-Dev/coqui-peer", rev = "51447094f485bf2a715939d76c6d8c3d1cddaa9b" }
 
 [lints.rust]
 missing_docs = "warn"
