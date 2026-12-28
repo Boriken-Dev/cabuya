@@ -7,6 +7,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::task::{Context, Poll, Waker};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -23,8 +24,8 @@ const MORE: u8 = 6;
 const FINISH: u8 = 7;
 /// A kind, then a stream id.
 const HEADER: usize = 5;
-/// How often the reader looks up to see whether the mux has ended. A channel's `receive` cannot be woken from outside, and the
-/// mux does not close the channel, so a close waits for the reader up to this long.
+/// How often the reader of a channel that cannot be woken ([`Channel::can_wake`]) looks up to see whether the mux has ended, and a
+/// patient send on a full link whether its stream has.
 const POLL: Duration = Duration::from_millis(100);
 /// How long a frame the mux itself owes the peer may wait on a full link. Credit that is never delivered would stall a stream
 /// for good, so past this the link is treated as gone.
@@ -399,6 +400,8 @@ struct StreamState {
     peer_finished: bool,
     finished: bool,
     ended: Option<StreamEnd>,
+    /// A [`Channel::wake`] of the stream that no `receive` has spent.
+    woken: bool,
 }
 
 impl StreamState {
@@ -416,6 +419,7 @@ impl StreamState {
             peer_finished: false,
             finished: false,
             ended: None,
+            woken: false,
         }
     }
 }
@@ -467,6 +471,18 @@ struct State {
     last_heard: Instant,
     /// A `ping` sent to size the windows is out, and its `pong` has not come.
     probing: bool,
+    /// The tasks waiting for a stream to accept. All of them are woken for each, and those that find none come back here.
+    acceptors: Vec<(Acceptor, Waker)>,
+    next_acceptor: u64,
+}
+
+/// Whose waker waits in [`State::acceptors`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Acceptor {
+    /// A caller of [`Mux::poll_accept`], known by its waker alone.
+    Task,
+    /// One [`Mux::accept_async`], which takes its waker away when it is dropped.
+    Future(u64),
 }
 
 struct Shared {
@@ -504,6 +520,15 @@ impl Shared {
         }
         drop(state);
         self.notify_all();
+        self.wake_acceptors();
+    }
+
+    /// Wakes every task waiting for a stream to accept. Outside the lock: a waker may run anything, a poll included.
+    fn wake_acceptors(&self) {
+        let waiting = core::mem::take(&mut self.lock().acceptors);
+        for (_, waker) in waiting {
+            waker.wake();
+        }
     }
 
     /// Wakes every waiter, on either condvar.
@@ -560,8 +585,8 @@ struct Owned<C: Channel> {
 impl<C: Channel> Drop for Owned<C> {
     fn drop(&mut self) {
         stop(&self.shared);
-        // Closing ends a blocked `receive` on a channel that does not implement `wake`, so the join below does not wait for the
-        // reader's poll. No stream is left to send on it: each held a share of this.
+        // Closing ends a blocked `receive` on most channels that cannot be woken, so the join below does not wait for the reader's
+        // poll. No stream is left to send on it: each held a share of this.
         self.channel.wake();
         self.channel.close();
         for thread in self.threads.drain(..) {
@@ -614,6 +639,8 @@ fn shared(side: Side, limits: Limits) -> Arc<Shared> {
             minute_began: Instant::now(),
             last_heard: Instant::now(),
             probing: false,
+            acceptors: Vec::new(),
+            next_acceptor: 0,
         }),
         changed: Condvar::new(),
         events: Condvar::new(),
@@ -787,21 +814,83 @@ impl<'c, C: Channel> Mux<'c, C> {
         let until = timeout.map(|limit| Instant::now() + limit);
         let mut state = self.shared.lock();
         loop {
-            if let Some(waiting) = state.pending.pop_front() {
-                return Ok(Some(Incoming {
-                    protocol: waiting.protocol,
-                    metadata: waiting.metadata,
-                    stream: self.handle(waiting.stream),
-                }));
-            }
-            if let Some(failure) = state.link {
-                return Err(failure);
-            }
-            if state.ended {
-                return Ok(None);
+            if let Some(next) = self.next_incoming(&mut state) {
+                return next;
             }
             state = wait(&self.shared.events, state, until).ok_or(Failure::Timeout)?;
         }
+    }
+
+    /// What an accept answers now: a stream that waits, or the link's end; `None` to go on waiting.
+    #[allow(clippy::type_complexity)]
+    fn next_incoming(&self, state: &mut State) -> Option<Result<Option<Incoming<'c, C>>, Failure>> {
+        if let Some(waiting) = state.pending.pop_front() {
+            return Some(Ok(Some(Incoming {
+                protocol: waiting.protocol,
+                metadata: waiting.metadata,
+                stream: self.handle(waiting.stream),
+            })));
+        }
+        if let Some(failure) = state.link {
+            return Some(Err(failure));
+        }
+        state.ended.then_some(Ok(None))
+    }
+
+    /// [`Mux::accept`] for a task: the next stream the peer opened, or [`Poll::Pending`] with the task's waker kept, to be woken
+    /// when a stream arrives or the link ends. No thread waits, and no runtime is needed.
+    ///
+    /// Any number of tasks may wait, and threads in `accept` beside them. All are woken for each stream: one takes it, and the
+    /// others are pending again. A waker is kept until the next stream or the link's end, once however often its task polls; a task
+    /// that may stop waiting sooner uses [`Mux::accept_async`], which takes it back.
+    ///
+    /// # Errors
+    ///
+    /// The link's own failure.
+    pub fn poll_accept(
+        &self,
+        context: &mut Context<'_>,
+    ) -> Poll<Result<Option<Incoming<'c, C>>, Failure>> {
+        self.poll_accept_as(Acceptor::Task, context)
+    }
+
+    fn poll_accept_as(
+        &self,
+        who: Acceptor,
+        context: &mut Context<'_>,
+    ) -> Poll<Result<Option<Incoming<'c, C>>, Failure>> {
+        let mut state = self.shared.lock();
+        if let Some(next) = self.next_incoming(&mut state) {
+            return Poll::Ready(next);
+        }
+        let waker = context.waker();
+        let kept = state.acceptors.iter_mut().find(|(other, held)| {
+            *other == who && (who != Acceptor::Task || held.will_wake(waker))
+        });
+        match kept {
+            Some((_, held)) => held.clone_from(waker),
+            None => state.acceptors.push((who, waker.clone())),
+        }
+        Poll::Pending
+    }
+
+    /// [`Mux::poll_accept`] as a future. Dropping it before it answers loses nothing: a stream that arrives goes to whoever
+    /// accepts next, and no other waiter misses its wake-up.
+    ///
+    /// # Errors
+    ///
+    /// The link's own failure.
+    pub async fn accept_async(&self) -> Result<Option<Incoming<'c, C>>, Failure> {
+        let waiting = {
+            let mut state = self.shared.lock();
+            let id = state.next_acceptor;
+            state.next_acceptor += 1;
+            Registered {
+                shared: &self.shared,
+                who: Acceptor::Future(id),
+            }
+        };
+        core::future::poll_fn(|context| self.poll_accept_as(waiting.who, context)).await
     }
 
     /// Whether the link is up, and if not since when.
@@ -823,6 +912,23 @@ impl<'c, C: Channel> Mux<'c, C> {
             closed: AtomicBool::new(false),
             closed_with: Mutex::new(None),
         }
+    }
+}
+
+/// Takes an [`Mux::accept_async`]'s waker away when the future is done or dropped.
+struct Registered<'a> {
+    shared: &'a Shared,
+    who: Acceptor,
+}
+
+impl Drop for Registered<'_> {
+    fn drop(&mut self) {
+        let mut state = self.shared.lock();
+        let at = state.acceptors.iter().position(|(who, _)| *who == self.who);
+        let waker = at.map(|at| state.acceptors.swap_remove(at));
+        drop(state);
+        // Outside the lock: the last waker of a task may drop the task, and what it holds.
+        drop(waker);
     }
 }
 
@@ -929,8 +1035,10 @@ impl<C: Channel> Reader<'_, '_, C> {
         {
             return self.shared.lost(Failure::Protocol);
         }
+        // Stopping wakes a channel that can be woken, so an idle link's reader sleeps until something arrives.
+        let wait = (!self.channel.can_wake()).then_some(POLL);
         while !self.shared.stop.load(Ordering::SeqCst) {
-            match self.channel.receive(Some(POLL)) {
+            match self.channel.receive(wait) {
                 Ok(Some(message)) => {
                     if !self.take(message) {
                         return self.shared.lost(Failure::Protocol);
@@ -981,6 +1089,7 @@ impl<C: Channel> Reader<'_, '_, C> {
         }
         drop(state);
         self.shared.notify_all();
+        self.shared.wake_acceptors();
     }
 
     /// One frame. `false` for what breaks the link as a whole: a frame no peer may send. What one stream does wrong ends that
@@ -1112,6 +1221,7 @@ impl<C: Channel> Reader<'_, '_, C> {
         self.shared.changed.notify_all();
         if opened {
             self.shared.events.notify_all();
+            self.shared.wake_acceptors();
         }
         for frame in reply.into_iter().chain(owed) {
             let _ = control(self.channel, &frame);
@@ -1623,6 +1733,7 @@ impl<C: Channel> Channel for Stream<'_, C> {
         loop {
             let entry = state.streams.get_mut(&self.id).ok_or(Failure::Protocol)?;
             if let Some(message) = entry.incoming.pop_front() {
+                entry.woken = false;
                 entry.held = entry.held.saturating_sub(message.len());
                 let owed = entry.read(message.len());
                 drop(state);
@@ -1643,6 +1754,9 @@ impl<C: Channel> Channel for Stream<'_, C> {
             }
             if entry.peer_finished {
                 return Ok(None);
+            }
+            if core::mem::take(&mut entry.woken) {
+                return Err(Failure::Timeout);
             }
             let Some(since) = entry.owed_since else {
                 state = wait(&self.shared.changed, state, until).ok_or(Failure::Timeout)?;
@@ -1675,6 +1789,25 @@ impl<C: Channel> Channel for Stream<'_, C> {
 
     fn close(&self) {
         self.close_with(CloseReason::Done, "");
+    }
+
+    /// The stream's own: it ends a `receive` of this stream, and of no other on the link.
+    fn wake(&self) {
+        if let Some(entry) = self.shared.lock().streams.get_mut(&self.id) {
+            entry.woken = true;
+        }
+        self.shared.changed.notify_all();
+    }
+
+    fn unwake(&self) {
+        if let Some(entry) = self.shared.lock().streams.get_mut(&self.id) {
+            entry.woken = false;
+        }
+    }
+
+    /// Whatever carries the link: the stream waits on the mux and not on the channel.
+    fn can_wake(&self) -> bool {
+        true
     }
 }
 

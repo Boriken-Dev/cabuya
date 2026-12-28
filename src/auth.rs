@@ -10,7 +10,7 @@ use std::collections::BTreeSet;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use coqui_builder::NonDefault;
@@ -917,6 +917,8 @@ fn check_size(message: &[u8]) -> Result<(), Error> {
 
 /// How often a kept record is tried again while waiting to receive.
 const FLUSH_POLL: Duration = Duration::from_millis(20);
+/// How often a wait on a channel that cannot be woken looks for a record kept since it began.
+const KEPT_POLL: Duration = Duration::from_millis(100);
 /// How often a send that waits for room looks for it.
 const ROOM_POLL: Duration = Duration::from_millis(1);
 
@@ -927,12 +929,22 @@ struct SealerState {
     waiting: Option<Vec<u8>>,
 }
 
+/// What a send that keeps a record has to know of the reader, which is what delivers it.
+#[derive(Default)]
+struct Reader {
+    /// It waits in the channel beneath, having found no kept record: set under the sealer's lock, so a record kept later sees it.
+    asleep: bool,
+    /// The channel beneath was woken to make it look again. That is no caller's `wake`.
+    nudged: bool,
+}
+
 /// A channel whose every message is inside a session. Anything that does not open ends it, and so does a connection cut before
 /// the peer's close record, which is how a relay would hide what it held back.
 pub struct Sealed<'a, C: Channel> {
     under: Under<'a, C>,
-    /// A `wake` no `receive` has spent: a wait for room to deliver a kept record ends on it too.
+    /// A `wake` no `receive` has spent. The channel beneath is woken for other reasons too, so this alone ends a `receive`.
     woken: AtomicBool,
+    reader: Mutex<Reader>,
     sealer: Mutex<SealerState>,
     opener: Mutex<Opener>,
     method: Method,
@@ -977,6 +989,7 @@ impl<'a, C: Channel> Sealed<'a, C> {
         Self {
             under,
             woken: AtomicBool::new(false),
+            reader: Mutex::new(Reader::default()),
             sealer: Mutex::new(SealerState {
                 sealer,
                 waiting: None,
@@ -1008,7 +1021,7 @@ impl<'a, C: Channel> Sealed<'a, C> {
         self.method
     }
 
-    /// How often [`Sealed::with_check`] asks: a second unless set.
+    /// How often [`Sealed::with_check`] asks: a second unless set, and at most every 20 ms while a `receive` waits.
     #[must_use]
     pub const fn with_check_every(mut self, recheck: Duration) -> Self {
         self.recheck = recheck;
@@ -1034,6 +1047,80 @@ impl<'a, C: Channel> Sealed<'a, C> {
         sent
     }
 
+    fn reader(&self) -> MutexGuard<'_, Reader> {
+        self.reader.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Keeps a record the channel had no room for, and has a reader that is asleep look again, since it is what delivers it. The
+    /// caller holds the sealer, as a reader does when it goes to sleep.
+    fn keep(&self, state: &mut SealerState, record: Vec<u8>) {
+        state.waiting = Some(record);
+        let mut reader = self.reader();
+        if reader.asleep {
+            reader.nudged = true;
+            self.channel().wake();
+        }
+    }
+
+    /// The next record of the channel beneath, delivering a kept one meanwhile.
+    fn next_record(&self, timeout: Option<Duration>) -> Result<Option<Vec<u8>>, Failure> {
+        let until = timeout.and_then(|limit| Instant::now().checked_add(limit));
+        let patience = (!self.channel().can_wake()).then_some(KEPT_POLL);
+        loop {
+            if !self.still_allowed() {
+                self.revoked.store(true, Ordering::SeqCst);
+                return Err(Failure::Permission);
+            }
+            // With nothing more to send, this is what delivers a kept record.
+            let kept = {
+                let mut state = self.sealer.lock().unwrap_or_else(PoisonError::into_inner);
+                match self.flush(&mut state) {
+                    Ok(()) => {
+                        self.reader().asleep = true;
+                        false
+                    }
+                    Err(Failure::NoProgress) => true,
+                    Err(failure) => return Err(failure),
+                }
+            };
+            let nap = [
+                until.map(|at| at.saturating_duration_since(Instant::now())),
+                if kept { Some(FLUSH_POLL) } else { patience },
+                self.until_check(),
+            ]
+            .into_iter()
+            .flatten()
+            .min();
+            let next = self.channel().receive(nap);
+            {
+                // Whatever ended the wait, the reader looks again now. A wake-up that came too late for it only makes it look twice.
+                let mut reader = self.reader();
+                reader.asleep = false;
+                reader.nudged = false;
+            }
+            // A message, an end or a timeout answered to the caller spends the caller's wake.
+            let woken = || self.woken.swap(false, Ordering::SeqCst);
+            if next != Err(Failure::Timeout) {
+                woken();
+                return next;
+            }
+            if woken() || until.is_some_and(|at| Instant::now() >= at) {
+                return next;
+            }
+        }
+    }
+
+    /// How long a wait may last before [`Sealed::with_check`] asks again; `None` without a check.
+    fn until_check(&self) -> Option<Duration> {
+        self.allowed.as_ref()?;
+        let checked = self.checked.lock().unwrap_or_else(PoisonError::into_inner);
+        Some(
+            self.recheck
+                .saturating_sub(checked.elapsed())
+                .max(FLUSH_POLL),
+        )
+    }
+
     fn still_allowed(&self) -> bool {
         let Some(allowed) = &self.allowed else {
             return true;
@@ -1057,7 +1144,7 @@ impl<C: Channel> Channel for Sealed<'_, C> {
         let record = state.sealer.seal(message).map_err(|_| Failure::Protocol)?;
         match self.channel().send(&record) {
             Err(Failure::NoProgress) => {
-                state.waiting = Some(record);
+                self.keep(&mut state, record);
                 Ok(())
             }
             other => other,
@@ -1088,41 +1175,8 @@ impl<C: Channel> Channel for Sealed<'_, C> {
             self.channel().close();
             return Err(Failure::Permission);
         }
-        if !self.still_allowed() {
-            self.revoked.store(true, Ordering::SeqCst);
-            return Err(Failure::Permission);
-        }
         let mut opener = self.opener.lock().unwrap_or_else(PoisonError::into_inner);
-        let until = timeout.map(|limit| Instant::now() + limit);
-        let incoming = loop {
-            // With nothing more to send, this is what delivers a kept record.
-            let waiting = {
-                let mut state = self.sealer.lock().unwrap_or_else(PoisonError::into_inner);
-                match self.flush(&mut state) {
-                    Ok(()) => false,
-                    Err(Failure::NoProgress) => true,
-                    Err(failure) => return Err(failure),
-                }
-            };
-            if !waiting {
-                break self
-                    .channel()
-                    .receive(until.map(|at| at.saturating_duration_since(Instant::now())));
-            }
-            let left = until.map_or(FLUSH_POLL, |at| {
-                at.saturating_duration_since(Instant::now())
-            });
-            match self.channel().receive(Some(left.min(FLUSH_POLL))) {
-                Err(Failure::Timeout)
-                    if until.is_none_or(|at| Instant::now() < at)
-                        && !self.woken.load(Ordering::SeqCst) => {}
-                other => break other,
-            }
-        };
-        // Whatever ended the wait spent any wake there was, as the channel beneath spent its own.
-        self.woken.store(false, Ordering::SeqCst);
-        let incoming = incoming?;
-        let Some(record) = incoming else {
+        let Some(record) = self.next_record(timeout)? else {
             return match opener.verify_end() {
                 Ok(()) => Ok(None),
                 Err(_) => Err(Failure::PathLost),
@@ -1150,7 +1204,8 @@ impl<C: Channel> Channel for Sealed<'_, C> {
         self.channel().close();
     }
 
-    /// Passed to the channel beneath, so a reader blocked in `receive` ends at once.
+    /// Passed to the channel beneath, so a reader blocked in `receive` ends at once. Waking that channel itself only makes the
+    /// reader look again.
     fn wake(&self) {
         self.woken.store(true, Ordering::SeqCst);
         self.channel().wake();
@@ -1158,7 +1213,17 @@ impl<C: Channel> Channel for Sealed<'_, C> {
 
     fn unwake(&self) {
         self.woken.store(false, Ordering::SeqCst);
+        let reader = self.reader();
         self.channel().unwake();
+        // A nudge its reader has not met yet went with it.
+        if reader.nudged {
+            self.channel().wake();
+        }
+    }
+
+    /// As the channel beneath.
+    fn can_wake(&self) -> bool {
+        self.channel().can_wake()
     }
 
     fn set_max_message(&self, bytes: usize) {

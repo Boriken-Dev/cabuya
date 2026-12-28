@@ -23,7 +23,8 @@ pub use joined::{JoinCounts, JoinEnd, JoinOptions, Joined, join, join_with};
 pub const LINK_PROTOCOL: &str = "link/1";
 /// How long a capability document may be.
 const MAX_DOCUMENT: usize = 64 * 1024;
-const ACCEPT_POLL: Duration = Duration::from_millis(100);
+/// The shortest time between two looks at the running streams' grants, whatever `Options::recheck` asks.
+const RECHECK_FLOOR: Duration = Duration::from_millis(10);
 
 /// Random for this process: a peer seeing another after a drop knows this side restarted and lost what it held, as against a blip.
 #[must_use]
@@ -132,7 +133,8 @@ impl Services {
 pub struct Options {
     /// What the mux will hold.
     pub limits: Limits,
-    /// How often a running stream's grant is asked about again. A grant taken away ends the stream within this.
+    /// How often a running stream's grant is asked about again, at most every 10 ms. A grant taken away ends the stream within
+    /// this. A link with no stream running asks nothing.
     pub recheck: Duration,
 }
 
@@ -214,6 +216,12 @@ struct Live<'c, C: Channel> {
     done: Arc<AtomicBool>,
 }
 
+/// How long the serving loop may wait for an open. With no stream running there is no grant to look at again, and nothing to wake
+/// for but the peer.
+fn until_recheck(running: bool, since: Duration, recheck: Duration) -> Option<Duration> {
+    running.then(|| recheck.saturating_sub(since))
+}
+
 /// Serves a link until it ends: `channel` has already proved `peer`. `first`, if given, is a message already read from it.
 pub fn serve<C: Channel>(
     channel: &C,
@@ -271,9 +279,10 @@ pub fn serve_with_terminal<'c, C: Channel>(
             scope.spawn(|| opener(mux));
             let live: Mutex<Vec<Live<'_, C>>> = Mutex::new(Vec::new());
             let mut checked = Instant::now();
+            let recheck = options.recheck.max(RECHECK_FLOOR);
             loop {
                 // Here rather than after an accept, so what a peer opens cannot put off its own revocation.
-                if checked.elapsed() >= options.recheck {
+                if checked.elapsed() >= recheck {
                     checked = Instant::now();
                     let mut held = live.lock().unwrap_or_else(PoisonError::into_inner);
                     held.retain(|running| {
@@ -300,7 +309,12 @@ pub fn serve_with_terminal<'c, C: Channel>(
                         false
                     });
                 }
-                match mux.accept(Some(ACCEPT_POLL)) {
+                let running = !live
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .is_empty();
+                let wait = until_recheck(running, checked.elapsed(), recheck);
+                match mux.accept(wait) {
                     Ok(Some(incoming)) => {
                         // A slow service holds up nothing here: each runs on its own thread, and this goes back to waiting.
                         let Incoming {
@@ -332,14 +346,18 @@ pub fn serve_with_terminal<'c, C: Channel>(
                                 });
                                 let stream = Arc::new(stream);
                                 let done = Arc::new(AtomicBool::new(false));
-                                live.lock()
-                                    .unwrap_or_else(PoisonError::into_inner)
-                                    .push(Live {
-                                        stream: Arc::clone(&stream),
-                                        protocol: protocol.clone(),
-                                        metadata: metadata.clone(),
-                                        done: Arc::clone(&done),
-                                    });
+                                let mut held = live.lock().unwrap_or_else(PoisonError::into_inner);
+                                if held.is_empty() {
+                                    // Its grant was looked at just now.
+                                    checked = Instant::now();
+                                }
+                                held.push(Live {
+                                    stream: Arc::clone(&stream),
+                                    protocol: protocol.clone(),
+                                    metadata: metadata.clone(),
+                                    done: Arc::clone(&done),
+                                });
+                                drop(held);
                                 let accepted = Accepted {
                                     peer: peer.to_owned(),
                                     claims: record.claims,
@@ -455,6 +473,8 @@ impl<C: Channel> Channel for Prefilled<'_, C> {
             .unwrap_or_else(PoisonError::into_inner)
             .take()
         {
+            // A message spends a wake, and the channel beneath does not know of this one.
+            self.channel.unwake();
             return Ok(Some(first));
         }
         self.channel.receive(timeout)
@@ -462,6 +482,18 @@ impl<C: Channel> Channel for Prefilled<'_, C> {
 
     fn close(&self) {
         self.channel.close();
+    }
+
+    fn wake(&self) {
+        self.channel.wake();
+    }
+
+    fn unwake(&self) {
+        self.channel.unwake();
+    }
+
+    fn can_wake(&self) -> bool {
+        self.channel.can_wake()
     }
 
     fn set_max_message(&self, bytes: usize) {
@@ -576,6 +608,20 @@ mod tests {
             drop(ours);
             host.join().unwrap();
         });
+    }
+
+    #[test]
+    fn a_link_with_no_stream_running_waits_for_its_peer_alone() {
+        let second = Duration::from_secs(1);
+        assert_eq!(until_recheck(false, second * 3, second), None);
+        assert_eq!(
+            until_recheck(true, second / 4, second),
+            Some(second * 3 / 4)
+        );
+        assert_eq!(
+            until_recheck(true, second * 3, second),
+            Some(Duration::ZERO)
+        );
     }
 
     #[test]
