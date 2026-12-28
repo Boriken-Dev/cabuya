@@ -153,6 +153,8 @@ class Stream {
   endedText = '';
   closed = false;
   changed = new Waiters();
+  #ending = new Waiters();
+  #endPromise;
 
   constructor(mux, id, protocol, metadata = new Uint8Array()) {
     this.mux = mux;
@@ -193,8 +195,10 @@ class Stream {
   async sendParts(body) {
     const size = Math.max(1, this.mux.limits.maxFrame);
     for (let at = 0; at + size < body.length; at += size) {
+      if (this.ended !== null) throw new StreamEnded(this.ended, this.endedText);
       await this.mux.send({ kind: 'more', stream: this.id, body: body.subarray(at, at + size) });
     }
+    if (this.ended !== null) throw new StreamEnded(this.ended, this.endedText);
     const last = Math.floor((body.length - 1) / size) * size;
     await this.mux.send({ kind: 'data', stream: this.id, body: body.subarray(last) });
   }
@@ -228,6 +232,12 @@ class Stream {
     return this.peerFinished;
   }
 
+  /** Resolves on stream or link termination. A half-close leaves it pending. */
+  get whenEnded() {
+    if (this.ended !== null) return Promise.resolve();
+    return this.#endPromise ??= this.#ending.wait();
+  }
+
   /** The next message, or null when the stream ended in order. Throws StreamEnded otherwise. */
   async receive() {
     for (;;) {
@@ -248,18 +258,24 @@ class Stream {
   /** Ends it from this side, saying why: 'refused', 'superseded' or 'revoked', so the other side knows not to simply try again. */
   close(reason = 'done', text = '') {
     if (this.closed) return;
-    this.closed = true;
     const tell = this.ended === null;
-    this.mux.streams.delete(this.id);
-    if (this.ended === null) this.ended = 'done';
-    this.changed.wake();
+    this.release();
     if (tell) this.mux.send({ kind: 'close', stream: this.id, reason, text: boundedText(text) }).catch(() => {});
+  }
+
+  /** Releases the local stream after both halves have finished, without sending a close. */
+  release() {
+    if (this.closed) return;
+    this.closed = true;
+    this.mux.streams.delete(this.id);
+    this.end('done');
   }
 
   end(why, text = '') {
     if (this.ended === null) {
       this.ended = why;
       this.endedText = text;
+      this.#ending.wake();
     }
     this.changed.wake();
   }
@@ -292,9 +308,9 @@ class Mux {
     this.peerIsOdd = side === 'answered';
   }
 
-  send(frame) {
-    if (this.ended !== null) return Promise.reject(new StreamEnded(this.ended));
-    return Promise.resolve(this.link.send(encodeFrame(frame)));
+  async send(frame) {
+    if (this.ended !== null) throw new StreamEnded(this.ended);
+    return this.link.send(encodeFrame(frame));
   }
 
   /** Whether the peer may open one more: a stream it has ended is not open, up to `maxEnded` of them. */
@@ -374,8 +390,13 @@ class Mux {
     } else if (stream !== undefined) {
       if (frame.kind === 'data' || frame.kind === 'more') this.part(stream, frame.body, frame.kind === 'data');
       else if (frame.kind === 'finish') {
-        stream.peerFinished = true;
-        stream.changed.wake();
+        if (stream.ended === null) {
+          if (stream.partialSize > 0) this.breakStream(stream);
+          else {
+            stream.peerFinished = true;
+            stream.changed.wake();
+          }
+        }
       } else if (frame.kind === 'credit') {
         stream.credit = Math.min(stream.credit + frame.bytes, 0xffffffff);
         stream.changed.wake();
@@ -389,12 +410,7 @@ class Mux {
     // A sender may start a message only while it has credit, so what is held before a new one is under the window.
     const starting = stream.partialSize === 0;
     if (stream.partialSize + body.length > this.limits.maxMessage || (starting && stream.held >= stream.window) || stream.peerFinished) {
-      stream.incoming.length = 0;
-      stream.partial = [];
-      stream.partialSize = 0;
-      stream.held = 0;
-      stream.end('broken');
-      this.send({ kind: 'close', stream: stream.id, reason: 'broken', text: '' }).catch(() => {});
+      this.breakStream(stream);
       return;
     }
     stream.held += body.length;
@@ -417,6 +433,15 @@ class Mux {
       stream.incoming.push(whole);
     }
     stream.changed.wake();
+  }
+
+  breakStream(stream) {
+    stream.incoming.length = 0;
+    stream.partial.length = 0;
+    stream.partialSize = 0;
+    stream.held = 0;
+    stream.end('broken');
+    this.send({ kind: 'close', stream: stream.id, reason: 'broken', text: '' }).catch(() => {});
   }
 
   lost(why) {

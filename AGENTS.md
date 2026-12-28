@@ -74,7 +74,7 @@ pub fn Stream::finished_by_peer(&self) -> bool                            // the
 
 ## `cabuya::ask`
 
-One question and a finished answer over a stream. Nothing of it is on the wire: the rules are in `docs/link.md`, "One question, one answer".
+One question and a finished answer over a stream, in Rust, JavaScript and Dart. Nothing of it is on the wire: the rules are in `docs/link.md`, "One question, one answer".
 
 ```rust
 pub struct Limits { pub max_question: usize /*1 MiB*/, pub max_part: usize /*1 MiB*/, pub max_answer: usize /*4 MiB*/, pub timeout: Duration /*30 s*/ }   // non_exhaustive, Default; Copy
@@ -109,6 +109,39 @@ let (question, mut reply) = Answerer::read(stream, Limits::default())?;
 reply.send(&question)?;
 reply.finish()?;
 ```
+
+JavaScript (`cabuya/ask`; times in milliseconds, bodies `Uint8Array`):
+
+```js
+DEFAULT_LIMITS   // { maxQuestion, maxPart, maxAnswer, timeout: 30000 }
+ask(mux, protocol, question, { metadata, limits, signal }) -> Promise<answer>   // signal: an AbortSignal that gives up
+answer.nextPart() -> Promise<Uint8Array | null>   // null only for a whole answer; one read at a time
+answer.readAll() -> Promise<Uint8Array[]>
+answer.cancel()
+for await (const part of answer) {}                // leaving it early gives up
+answer(stream, async (question, reply) => {}, { limits }) -> Promise   // reads the question, runs the handler, closes the stream
+reply.send(part); reply.finish(); reply.refuse(text)   // send and finish are async
+reply.givenUp                                      // flag
+reply.whenGivenUp                                  // Promise<boolean>: resolves when the stream ends
+class AskError extends Error { kind: 'rejected'|'cut-short'|'limit'|'cancelled'|'bad-question'|'channel'; reason; text; limit; maximum }
+```
+
+Dart (`package:cabuya/cabuya.dart`):
+
+```dart
+const AskLimits({maxQuestion, maxPart, maxAnswer, timeout})
+Future<Answer> ask(Mux mux, String protocol, Uint8List question, {Uint8List? metadata, AskLimits limits})
+Future<Uint8List?> Answer.nextPart()      // null only for a whole answer; one read at a time
+Future<List<Uint8List>> Answer.readAll()
+Stream<Uint8List> Answer.parts            // cancelling the subscription gives up
+void Answer.cancel()
+Future<T> answer<T>(MuxStream stream, FutureOr<T> Function(Uint8List question, Answerer reply) handler, {AskLimits limits})
+Answerer.send(part); Answerer.finish(); Answerer.refuse(text)
+bool Answerer.givenUp; Future<bool> Answerer.whenGivenUp   // `.timeout(...)` for a bounded wait
+final class AskError implements Exception { String kind; String? reason, text, limit; Object? maximum, cause; }
+```
+
+Both also have the stream's end alone: `stream.whenEnded` and `MuxStream.whenEnded`, which a `finish` does not complete.
 
 ## `cabuya::link`
 

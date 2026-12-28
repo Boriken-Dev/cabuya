@@ -9,6 +9,8 @@ import 'dart:convert';
 import 'dart:math';
 import 'dart:typed_data';
 
+part 'ask.dart';
+
 const int _open = 0;
 const int _data = 1;
 const int _credit = 2;
@@ -267,6 +269,7 @@ final class MuxStream {
   String _endedText = '';
   bool _closed = false;
   Completer<void> _changed = Completer();
+  Completer<void>? _ending;
 
   void _wake() {
     final changed = _changed;
@@ -317,11 +320,13 @@ final class MuxStream {
     final size = max(1, _mux.limits.maxFrame);
     var at = 0;
     while (message.length - at > size) {
+      _checkOpen();
       await _mux._send(
         MoreFrame(id, Uint8List.sublistView(message, at, at + size)),
       );
       at += size;
     }
+    _checkOpen();
     await _mux._send(DataFrame(id, Uint8List.sublistView(message, at)));
   }
 
@@ -354,6 +359,10 @@ final class MuxStream {
   /// in order, and this tells them apart: false after a null means what the peer sent may be a part of what it meant to.
   bool get finishedByPeer => _peerFinished;
 
+  /// Completes when the stream or link ends. A half-close leaves it pending.
+  Future<void> get whenEnded =>
+      _ended == null ? (_ending ??= Completer()).future : Future<void>.value();
+
   /// The next message, or null when the stream ended in order. Throws [StreamEnded] otherwise.
   Future<Uint8List?> receive() async {
     for (;;) {
@@ -377,11 +386,8 @@ final class MuxStream {
   /// Ends it from this side, saying why: refused, superseded or revoked, so the other side knows not to simply try again.
   void close([CloseReason reason = CloseReason.done, String text = '']) {
     if (_closed) return;
-    _closed = true;
     final tell = _ended == null;
-    _mux._streams.remove(id);
-    _ended ??= 'done';
-    _wake();
+    _release();
     if (tell) {
       unawaited(
         _mux
@@ -391,10 +397,19 @@ final class MuxStream {
     }
   }
 
+  void _release() {
+    if (_closed) return;
+    _closed = true;
+    _mux._streams.remove(id);
+    _end('done');
+  }
+
   void _end(String why, [String text = '']) {
     if (_ended == null) {
       _ended = why;
       _endedText = text;
+      _ending?.complete();
+      _ending = null;
     }
     _wake();
   }
@@ -467,9 +482,9 @@ final class Mux {
   /// When the link ended, for a host deciding what is lost.
   DateTime? get endedAt => _endedAt;
 
-  Future<void> _send(Frame frame) {
+  Future<void> _send(Frame frame) async {
     final ended = _ended;
-    if (ended != null) return Future.error(StreamEnded(ended));
+    if (ended != null) throw StreamEnded(ended);
     return _sendRaw(frame.encode());
   }
 
@@ -551,9 +566,13 @@ final class Mux {
           stream._wake();
         }
       case FinishFrame():
-        if (stream != null) {
-          stream._peerFinished = true;
-          stream._wake();
+        if (stream != null && stream._ended == null) {
+          if (stream._partial.isNotEmpty) {
+            _breakStream(stream);
+          } else {
+            stream._peerFinished = true;
+            stream._wake();
+          }
         }
       case CloseFrame(reason: final reason, text: final text):
         stream?._end(reason.name, text);
@@ -610,15 +629,7 @@ final class Mux {
     if (stream._partial.length + body.length > limits.maxMessage ||
         (starting && stream._held >= stream._window) ||
         stream._peerFinished) {
-      stream._incoming.clear();
-      stream._partial.clear();
-      stream._held = 0;
-      stream._end('broken');
-      unawaited(
-        _send(
-          CloseFrame(stream.id, CloseReason.broken),
-        ).catchError((Object _) {}),
-      );
+      _breakStream(stream);
       return;
     }
     stream._held += body.length;
@@ -626,6 +637,18 @@ final class Mux {
     if (!last) return;
     stream._incoming.add(stream._partial.takeBytes());
     stream._wake();
+  }
+
+  void _breakStream(MuxStream stream) {
+    stream._incoming.clear();
+    stream._partial.clear();
+    stream._held = 0;
+    stream._end('broken');
+    unawaited(
+      _send(
+        CloseFrame(stream.id, CloseReason.broken),
+      ).catchError((Object _) {}),
+    );
   }
 
   void _lost(String why) {

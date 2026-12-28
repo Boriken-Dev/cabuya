@@ -299,24 +299,9 @@ fn start_joiner(node: &Path, module: &Path, mode: &str) -> (Child, Arc<Frames>) 
     (child, stdio)
 }
 
-fn node() -> Option<PathBuf> {
-    let found =
-        std::env::var_os("CABUYA_TEST_NODE").map_or_else(|| PathBuf::from("node"), PathBuf::from);
-    let version = Command::new(&found).arg("--version").output().ok()?;
-    let text = String::from_utf8(version.stdout).ok()?;
-    let major: u32 = text
-        .trim()
-        .trim_start_matches('v')
-        .split('.')
-        .next()?
-        .parse()
-        .ok()?;
-    (major >= 22).then_some(found)
-}
-
 fn noise_module() -> Option<(PathBuf, PathBuf)> {
     let module = std::env::var_os("CABUYA_TEST_NOISE").map(PathBuf::from);
-    match (node(), module) {
+    match (common::node(), module) {
         (Some(node), Some(module)) if module.exists() => Some((node, module)),
         (_, module) => {
             assert!(module.is_none(), "a module was named and could not be used");

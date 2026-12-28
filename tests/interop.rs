@@ -1,15 +1,20 @@
 //! A link of this crate on one end and a link of `agentic-peer` on the other, over an in-memory channel: both sides, both
-//! proof methods, a stream opened each way, and a stream ended by a grant taken away and by an admission refusing.
+//! proof methods, a stream opened each way, and a stream ended by a grant taken away and by an admission refusing. And one
+//! question each way with the JavaScript call layer, over a child's standard streams.
 #![allow(clippy::std_instead_of_core, clippy::std_instead_of_alloc)]
 
 mod common;
 
-use std::sync::Arc;
+use std::io::{Read, Write};
+use std::path::Path;
+use std::process::{ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
+use cabuya::ask::{Answerer, Limits, ask};
 use coqui_transport::frame::LengthPrefix;
 use coqui_transport::{Channel, Failure, StreamChannel, StreamChannelBuilder, memory};
 use coqui_transport_previous as previous;
@@ -460,4 +465,87 @@ fn credit_by_half_windows_meets_credit_for_each_message_both_ways_round() {
     let _deadline = common::within(90);
     flow_both_ways(true);
     flow_both_ways(false);
+}
+
+/// A child's standard streams as a link: each message is a little-endian `u32` length, then its bytes.
+struct Streams {
+    input: Mutex<ChildStdin>,
+    output: Mutex<Receiver<Vec<u8>>>,
+}
+
+impl Channel for Streams {
+    fn send(&self, message: &[u8]) -> Result<(), Failure> {
+        let mut framed = u32::try_from(message.len()).unwrap().to_le_bytes().to_vec();
+        framed.extend_from_slice(message);
+        let mut input = self.input.lock().unwrap();
+        input
+            .write_all(&framed)
+            .and_then(|()| input.flush())
+            .map_err(|_| Failure::PathLost)
+    }
+
+    fn receive(&self, timeout: Option<Duration>) -> Result<Option<Vec<u8>>, Failure> {
+        let output = self.output.lock().unwrap();
+        match output.recv_timeout(timeout.unwrap_or(Duration::from_secs(20))) {
+            Ok(message) => Ok(Some(message)),
+            Err(RecvTimeoutError::Disconnected) => Ok(None),
+            Err(RecvTimeoutError::Timeout) => Err(Failure::Timeout),
+        }
+    }
+
+    fn close(&self) {}
+}
+
+#[test]
+fn a_question_is_asked_and_answered_each_way_with_javascript() {
+    let _deadline = common::within(90);
+    let Some(node) = common::node() else {
+        eprintln!("SKIPPED: needs Node 22 or later, on the path or named by CABUYA_TEST_NODE");
+        return;
+    };
+    let mut node = Command::new(node)
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/asked_and_answered.mjs"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdout = node.stdout.take().unwrap();
+    let (messages, output) = channel();
+    let reader = thread::spawn(move || {
+        let mut length = [0; 4];
+        while stdout.read_exact(&mut length).is_ok() {
+            let mut message = vec![0; u32::from_le_bytes(length) as usize];
+            if stdout.read_exact(&mut message).is_err() || messages.send(message).is_err() {
+                return;
+            }
+        }
+    });
+    let link = Streams {
+        input: Mutex::new(node.stdin.take().unwrap()),
+        output: Mutex::new(output),
+    };
+    let limits = cabuya::mux::Limits::default();
+    cabuya::mux::Mux::run(&link, cabuya::mux::Side::Dialed, limits, None, |mux| {
+        let call = Limits::default();
+        let answer = ask(mux, "js/1", b"", b"from rust", call).unwrap();
+        assert_eq!(
+            answer.read_all().unwrap(),
+            [b"javascript heard".to_vec(), b"from rust".to_vec()]
+        );
+
+        let incoming = mux
+            .accept(WAIT)
+            .unwrap()
+            .expect("a question from the child");
+        assert_eq!(incoming.protocol, "rust/1");
+        assert_eq!(incoming.metadata, b"meta");
+        let (question, mut reply) = Answerer::read(&incoming.stream, call).unwrap();
+        assert_eq!(question, b"from javascript");
+        reply.send(b"rust heard").unwrap();
+        reply.send(&question).unwrap();
+        reply.finish().unwrap();
+        // The child leaves once it has read the whole answer.
+        assert!(node.wait().unwrap().success());
+    });
+    reader.join().unwrap();
 }
