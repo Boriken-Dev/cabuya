@@ -20,6 +20,7 @@ test('the vectors are the wire', () => {
     if (vector.kind === 'close') assert.equal(frame.text, vector.text ?? '');
     if (vector.body !== undefined) assert.deepEqual([...frame.body], [...unhex(vector.body)]);
     if (vector.bytes !== undefined) assert.equal(frame.bytes, vector.bytes);
+    if (vector.codings !== undefined) assert.equal(frame.codings, vector.codings);
     if (vector.reason !== undefined) assert.equal(frame.reason, vector.reason);
     assert.deepEqual([...encodeFrame(frame)], [...bytes], vector.name);
   }
@@ -169,7 +170,7 @@ test('a long message arrives whole, cut into frames', async () => {
   assert.equal(message.length, 4106);
   assert.ok(message.every((byte) => byte === 9));
   const kinds = a.sent.map((frame) => decodeFrame(frame).kind);
-  assert.deepEqual(kinds, ['open', 'more', 'more', 'more', 'more', 'data']);
+  assert.deepEqual(kinds, ['open', 'takes', 'more', 'more', 'more', 'more', 'data']);
   assert.equal(await Promise.race([incoming.receive(), Promise.resolve('nothing yet')]), 'nothing yet');
 });
 
@@ -231,13 +232,16 @@ test('a refusal reaches the opener as a refusal, and the link goes on', async ()
   assert.equal(text(await within(acp.receive())), 'still here');
 });
 
-/** A hostile peer, by frames, against a real mux. */
+/** A hostile peer, by frames, against a real mux. What the mux says it unpacks is left out of `sent`. */
 function against(limits = {}) {
   const sent = [];
   let listen;
   let onClose;
   const mux = createMux({
-    send: async (message) => sent.push(decodeFrame(message)),
+    send: async (message) => {
+      const frame = decodeFrame(message);
+      if (frame.kind !== 'takes') sent.push(frame);
+    },
     onMessage: (handler) => {
       listen = handler;
     },

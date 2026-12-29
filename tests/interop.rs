@@ -1,13 +1,15 @@
 //! A link of this crate on one end and a link of `agentic-peer` on the other, over an in-memory channel: both sides, both
-//! proof methods, a stream opened each way, and a stream ended by a grant taken away and by an admission refusing. And one
-//! question each way with the JavaScript call layer, over a child's standard streams.
+//! proof methods, a stream opened each way, and a stream ended by a grant taken away and by an admission refusing. And
+//! questions each way with the JavaScript call layer, plain and packed, over a child's standard streams.
 #![allow(clippy::std_instead_of_core, clippy::std_instead_of_alloc)]
 
 mod common;
 
 use std::io::{Read, Write};
 use std::path::Path;
-use std::process::{ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
+#[cfg(feature = "pack")]
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
@@ -95,12 +97,12 @@ impl Channel for Current<'_> {
 }
 
 macro_rules! stack {
-    ($name:ident, $krate:ident, $wrap:ident, $transport:ident) => {
+    ($name:ident, $krate:ident, $wrap:ident, $transport:ident, $limits:expr) => {
         mod $name {
             use super::*;
             use $krate::auth::{Identity, Method, Proof, Sealed, Trust, prove, prove_out};
             use $krate::link::{Host, Options, Services, serve_with};
-            use $krate::mux::{Limits, Mux, Side, StreamEnd};
+            use $krate::mux::{Mux, Side, StreamEnd};
             use $krate::peers::{MemoryPeers, NoEvents, PeerRecord, PeerStore};
             use $transport::{Channel, Failure};
 
@@ -139,7 +141,7 @@ macro_rules! stack {
                 let done = prove_out(&proof, channel, Duration::from_secs(20), 1 << 16).unwrap();
                 assert_eq!(done.peer.to_string(), server);
                 let sealed = Sealed::new(channel, done.session);
-                Mux::run(&sealed, Side::Dialed, Limits::default(), None, |mux| {
+                Mux::run(&sealed, Side::Dialed, $limits, None, |mux| {
                     let echo = mux.open("echo/1").unwrap();
                     echo.send(b"hello").unwrap();
                     assert_eq!(echo.receive(WAIT).unwrap().unwrap(), b"echo:hello");
@@ -229,6 +231,7 @@ macro_rules! stack {
                     }),
                 );
                 let mut options = Options::default();
+                options.limits = $limits;
                 options.recheck = Duration::from_millis(20);
                 let (store_ref, peer_ref) = (&store, &peer);
                 serve_with(
@@ -270,8 +273,21 @@ macro_rules! stack {
     };
 }
 
-stack!(link_side, cabuya, Current, coqui_transport);
-stack!(peer_side, agentic_peer, Previous, previous);
+/// This crate's limits for a link with `agentic-peer` as it is pinned, which was built before `takes` and ends a link on one.
+fn towards_older() -> cabuya::mux::Limits {
+    let mut limits = cabuya::mux::Limits::default();
+    limits.takes_packed = false;
+    limits
+}
+
+stack!(link_side, cabuya, Current, coqui_transport, towards_older());
+stack!(
+    peer_side,
+    agentic_peer,
+    Previous,
+    previous,
+    agentic_peer::mux::Limits::default()
+);
 
 /// One run of a link: `dial` and `answer` are each a different library's side.
 fn run(
@@ -425,7 +441,7 @@ fn flow_both_ways(this_crate_dials: bool) {
     let ours_on = if this_crate_dials { &near } else { &far };
     let theirs_on = if this_crate_dials { &far } else { &near };
     let (ours, theirs) = (Current(ours_on), Previous(theirs_on));
-    let mut our_limits = cabuya::mux::Limits::default();
+    let mut our_limits = towards_older();
     our_limits.window = 8;
     our_limits.max_frame = 16;
     our_limits.send_wait = Duration::from_secs(10);
@@ -496,15 +512,19 @@ impl Channel for Streams {
     fn close(&self) {}
 }
 
-#[test]
-fn a_question_is_asked_and_answered_each_way_with_javascript() {
-    let _deadline = common::within(90);
+/// A script of this folder under Node, with its standard streams as a link, and the thread reading them. `None`, having said
+/// so, where there is no Node.
+fn javascript(script: &str) -> Option<(Child, Streams, thread::JoinHandle<()>)> {
     let Some(node) = common::node() else {
         eprintln!("SKIPPED: needs Node 22 or later, on the path or named by CABUYA_TEST_NODE");
-        return;
+        return None;
     };
     let mut node = Command::new(node)
-        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/asked_and_answered.mjs"))
+        .arg(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests")
+                .join(script),
+        )
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -523,6 +543,15 @@ fn a_question_is_asked_and_answered_each_way_with_javascript() {
     let link = Streams {
         input: Mutex::new(node.stdin.take().unwrap()),
         output: Mutex::new(output),
+    };
+    Some((node, link, reader))
+}
+
+#[test]
+fn a_question_is_asked_and_answered_each_way_with_javascript() {
+    let _deadline = common::within(90);
+    let Some((mut node, link, reader)) = javascript("asked_and_answered.mjs") else {
+        return;
     };
     let limits = cabuya::mux::Limits::default();
     cabuya::mux::Mux::run(&link, cabuya::mux::Side::Dialed, limits, None, |mux| {
@@ -548,4 +577,75 @@ fn a_question_is_asked_and_answered_each_way_with_javascript() {
         assert!(node.wait().unwrap().success());
     });
     reader.join().unwrap();
+}
+
+/// A link that counts the bytes of the messages it carries, each way.
+#[cfg(feature = "pack")]
+struct Carried {
+    link: Streams,
+    sent: AtomicUsize,
+    received: AtomicUsize,
+}
+
+#[cfg(feature = "pack")]
+impl Channel for Carried {
+    fn send(&self, message: &[u8]) -> Result<(), Failure> {
+        self.sent.fetch_add(message.len(), Ordering::Relaxed);
+        self.link.send(message)
+    }
+
+    fn receive(&self, timeout: Option<Duration>) -> Result<Option<Vec<u8>>, Failure> {
+        let message = self.link.receive(timeout)?;
+        let length = message.as_ref().map_or(0, Vec::len);
+        self.received.fetch_add(length, Ordering::Relaxed);
+        Ok(message)
+    }
+
+    fn close(&self) {}
+}
+
+#[cfg(feature = "pack")]
+#[test]
+fn packed_messages_cross_to_javascript_and_back() {
+    let _deadline = common::within(90);
+    let Some((mut node, link, reader)) = javascript("packed_both_ways.mjs") else {
+        return;
+    };
+    let link = Carried {
+        link,
+        sent: AtomicUsize::new(0),
+        received: AtomicUsize::new(0),
+    };
+    let list: Vec<u8> = (0..4000)
+        .flat_map(|id| format!("{{\"id\":{id},\"name\":\"entry {id}\"}},").into_bytes())
+        .collect();
+    let mut limits = cabuya::mux::Limits::default();
+    limits.max_frame = 1024;
+    let mut call = Limits::default();
+    call.pack_from = Some(100);
+    cabuya::mux::Mux::run(&link, cabuya::mux::Side::Dialed, limits, None, |mux| {
+        for (protocol, asked) in [("rust/1", &b"the list"[..]), ("rust/2", &list)] {
+            let incoming = mux
+                .accept(WAIT)
+                .unwrap()
+                .expect("a question from the child");
+            assert_eq!(incoming.protocol, protocol);
+            let (question, mut reply) = Answerer::read(&incoming.stream, call).unwrap();
+            assert_eq!(question, asked);
+            reply.send(&list).unwrap();
+            reply.finish().unwrap();
+        }
+        let answer = ask(mux, "js/1", b"", &list, call).unwrap();
+        assert_eq!(answer.read_all().unwrap(), std::slice::from_ref(&list));
+        assert!(node.wait().unwrap().success());
+    });
+    reader.join().unwrap();
+    // Three copies of the list left and two came, each way in fewer bytes than one plain copy.
+    let (sent, received) = (link.sent.into_inner(), link.received.into_inner());
+    assert!(sent < list.len(), "{sent} sent for three of {}", list.len());
+    assert!(
+        received < list.len(),
+        "{received} received for two of {}",
+        list.len()
+    );
 }

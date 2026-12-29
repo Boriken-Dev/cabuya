@@ -35,6 +35,9 @@ pub struct Limits {
     pub max_answer: usize,
     /// The asker's budget from sending the question through reading the end. The server uses this for reading the question.
     pub timeout: Duration,
+    /// Not a bound: what this side sends of the call, the asker's question or the answering side's parts, is packed from this
+    /// many bytes on ([`Stream::pack_from`]). `None` leaves the stream as it is. The bounds above count unpacked bytes.
+    pub pack_from: Option<usize>,
 }
 
 impl Default for Limits {
@@ -44,6 +47,7 @@ impl Default for Limits {
             max_part: 1024 * 1024,
             max_answer: 4 * 1024 * 1024,
             timeout: Duration::from_secs(30),
+            pack_from: None,
         }
     }
 }
@@ -162,6 +166,7 @@ pub fn ask<'c, C: Channel>(
     limits: Limits,
 ) -> Result<Answer<'c, C>, Error> {
     let stream = mux.open_with(protocol, metadata).map_err(Error::Channel)?;
+    stream.pack_from(limits.pack_from);
     let budget = Budget::new(limits.timeout);
     let left = budget.left()?.min(Duration::from_secs(u64::from(u32::MAX)));
     let sent = stream.send_question(question, Instant::now() + left);
@@ -292,7 +297,13 @@ impl<'s> Answerer<'s> {
             Ok(question)
         })();
         match question {
-            Ok(question) => Ok((question, answer)),
+            Ok(question) => {
+                // Not asked for here, what the handler set on the stream stands.
+                if limits.pack_from.is_some() {
+                    stream.pack_from(limits.pack_from);
+                }
+                Ok((question, answer))
+            }
             Err(error) => {
                 answer.refuse(&error.to_string());
                 Err(error)

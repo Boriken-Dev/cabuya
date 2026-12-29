@@ -1,5 +1,7 @@
 // Named channels inside one link, for a browser or Node: the wire in docs/link.md, which vectors/mux.json holds as data. It is
 // given a link that already proved its peer, and adds no trust of its own.
+import { canPack, canUnpack, deflate, inflate } from './deflate.mjs';
+
 const OPEN = 0;
 const DATA = 1;
 const CREDIT = 2;
@@ -8,6 +10,10 @@ const PING = 4;
 const PONG = 5;
 const MORE = 6;
 const FINISH = 7;
+const TAKES = 8;
+const PACKED = 9;
+/** The bit of `takes` for raw deflate. */
+const DEFLATE = 1;
 const HEADER = 5;
 const REASONS = ['done', 'refused', 'broken', 'superseded', 'revoked'];
 const MAX_PROTOCOL = 64;
@@ -25,6 +31,8 @@ export const DEFAULT_LIMITS = Object.freeze({
   maxMetadata: 4096,
   maxPendingOpens: 8,
   maxOpensPerMinute: 600,
+  /** Whether to tell the peer that packed messages are unpacked here. False for a peer too old to know the frame. */
+  takesPacked: true,
 });
 
 /** A protocol token: printable ASCII with no spaces, commas or equals signs, so it can go in a DNS-SD record as it is. */
@@ -49,9 +57,12 @@ export function encodeFrame(frame) {
     body[0] = token.length;
     body.set(token, 1);
     body.set(metadata, 1 + token.length);
-  } else if (frame.kind === 'data' || frame.kind === 'more') {
-    kind = frame.kind === 'data' ? DATA : MORE;
+  } else if (frame.kind === 'data' || frame.kind === 'more' || frame.kind === 'packed') {
+    kind = frame.kind === 'data' ? DATA : frame.kind === 'more' ? MORE : PACKED;
     body = frame.body;
+  } else if (frame.kind === 'takes') {
+    kind = TAKES;
+    body = Uint8Array.of(frame.codings);
   } else if (frame.kind === 'finish') {
     kind = FINISH;
     body = new Uint8Array();
@@ -101,6 +112,10 @@ export function decodeFrame(bytes) {
       return body.length > 0 ? { kind: 'data', stream, body: body.slice() } : null;
     case MORE:
       return body.length > 0 ? { kind: 'more', stream, body: body.slice() } : null;
+    case PACKED:
+      return body.length > 0 ? { kind: 'packed', stream, body: body.slice() } : null;
+    case TAKES:
+      return stream === 0 && body.length === 1 ? { kind: 'takes', codings: body[0] } : null;
     case FINISH:
       return body.length === 0 ? { kind: 'finish', stream } : null;
     case CREDIT: {
@@ -152,9 +167,19 @@ class Stream {
   ended = null;
   endedText = '';
   closed = false;
+  /** Pack messages of at least this many bytes, when the peer unpacks them and packing makes them smaller. Null packs none. */
+  packFrom = null;
   changed = new Waiters();
   #ending = new Waiters();
   #endPromise;
+  /** What leaves this stream, one after another, so that a message being packed is not passed by the next. */
+  #tail = Promise.resolve();
+  #queued = 0;
+  /** Messages accepted and not yet on the link. */
+  #unstarted = 0;
+  /** Closed here in order while messages were still unsent: they go first. */
+  #draining = false;
+  #reads = Promise.resolve();
 
   constructor(mux, id, protocol, metadata = new Uint8Array()) {
     this.mux = mux;
@@ -187,27 +212,72 @@ class Stream {
     if (this.finished) throw new RangeError('this side said it was done');
     if (this.credit <= 0) return false;
     this.credit -= body.length;
-    this.sendParts(body).catch(() => {});
+    this.#dispatch(body).catch(() => {});
     return true;
   }
 
+  #check() {
+    if (this.ended !== null && !this.#draining) throw new StreamEnded(this.ended, this.endedText);
+  }
+
+  /** Runs `job` once what was queued before it is done, and at once when nothing was. */
+  #inTurn(job) {
+    const turn = this.#queued === 0 ? job() : this.#tail.then(job);
+    this.#queued += 1;
+    const done = () => {
+      this.#queued -= 1;
+    };
+    this.#tail = turn.then(done, done);
+    return turn;
+  }
+
+  /** Sends one admitted message, its plain length already taken from the credit. */
+  #dispatch(body) {
+    const packing = this.packFrom !== null && body.length >= this.packFrom && this.mux.peerTakes && this.mux.packs;
+    // A copy where the bytes are read later, since the caller may use its buffer again after trySend.
+    const message = packing || this.#queued > 0 ? new Uint8Array(body) : body;
+    this.#unstarted += 1;
+    return this.#inTurn(async () => {
+      let bytes = message;
+      try {
+        this.#check();
+        if (packing) {
+          const small = await deflate(message).catch(() => null);
+          this.#check();
+          if (small !== null && small.length < message.length) {
+            bytes = small;
+            // Credit counts what crosses the link.
+            this.credit = Math.min(this.credit + message.length - small.length, 0xffffffff);
+            this.changed.wake();
+          }
+        }
+      } finally {
+        this.#unstarted -= 1;
+      }
+      await this.#sendParts(bytes, bytes !== message);
+    });
+  }
+
   /** In parts, so another stream's message can pass between them. */
-  async sendParts(body) {
+  async #sendParts(body, packed) {
     const size = Math.max(1, this.mux.limits.maxFrame);
     for (let at = 0; at + size < body.length; at += size) {
-      if (this.ended !== null) throw new StreamEnded(this.ended, this.endedText);
+      this.#check();
       await this.mux.send({ kind: 'more', stream: this.id, body: body.subarray(at, at + size) });
     }
-    if (this.ended !== null) throw new StreamEnded(this.ended, this.endedText);
+    this.#check();
     const last = Math.floor((body.length - 1) / size) * size;
-    await this.mux.send({ kind: 'data', stream: this.id, body: body.subarray(last) });
+    await this.mux.send({ kind: packed ? 'packed' : 'data', stream: this.id, body: body.subarray(last) });
   }
 
   /** Says this side will send nothing more, and goes on reading. The peer's receive answers null after what was sent. */
   async finish() {
     if (this.ended !== null) throw new StreamEnded(this.ended, this.endedText);
     this.finished = true;
-    await this.mux.send({ kind: 'finish', stream: this.id });
+    await this.#inTurn(async () => {
+      this.#check();
+      await this.mux.send({ kind: 'finish', stream: this.id });
+    });
   }
 
   /** Sends one message, waiting for credit, so a slow reader is felt as a wait here and nowhere else. */
@@ -221,7 +291,7 @@ class Stream {
       await this.changed.wait();
     }
     this.credit -= body.length;
-    await this.sendParts(body);
+    await this.#dispatch(body);
   }
 
   /**
@@ -239,14 +309,25 @@ class Stream {
   }
 
   /** The next message, or null when the stream ended in order. Throws StreamEnded otherwise. */
-  async receive() {
+  receive() {
+    // One read at a time, so that a message being unpacked is not passed by the next.
+    const read = this.#reads.then(() => this.#next());
+    this.#reads = read.catch(() => {});
+    return read;
+  }
+
+  async #next() {
     for (;;) {
       if (this.incoming.length > 0) {
-        const message = this.incoming.shift();
-        this.held -= message.length;
+        const { bytes, packed } = this.incoming.shift();
+        this.held -= bytes.length;
         // Reading frees room, so this is where credit goes back.
-        this.mux.send({ kind: 'credit', stream: this.id, bytes: message.length }).catch(() => {});
-        return message;
+        this.mux.send({ kind: 'credit', stream: this.id, bytes: bytes.length }).catch(() => {});
+        if (!packed) return bytes;
+        const message = await inflate(bytes, this.mux.limits.maxMessage);
+        if (message !== null) return message;
+        this.mux.breakStream(this);
+        throw new StreamEnded(this.ended, this.endedText);
       }
       if (this.ended === 'done') return null;
       if (this.ended !== null) throw new StreamEnded(this.ended, this.endedText);
@@ -259,8 +340,12 @@ class Stream {
   close(reason = 'done', text = '') {
     if (this.closed) return;
     const tell = this.ended === null;
+    const after = tell && reason === 'done' && this.#unstarted > 0;
+    if (after) this.#draining = true;
     this.release();
-    if (tell) this.mux.send({ kind: 'close', stream: this.id, reason, text: boundedText(text) }).catch(() => {});
+    if (!tell) return;
+    const close = () => this.mux.send({ kind: 'close', stream: this.id, reason, text: boundedText(text) });
+    (after ? this.#inTurn(close) : close()).catch(() => {});
   }
 
   /** Releases the local stream after both halves have finished, without sending a close. */
@@ -299,6 +384,7 @@ class Mux {
   minuteBegan = Date.now();
   accepting = new Waiters();
   opening = Promise.resolve();
+  peerTakes = false;
 
   constructor(link, side, limits) {
     this.link = link;
@@ -306,11 +392,25 @@ class Mux {
     this.limits = limits;
     this.nextStream = side === 'dialed' ? 1 : 2;
     this.peerIsOdd = side === 'answered';
+    this.packs = canPack();
+    this.unpacks = limits.takesPacked && canUnpack();
+    /** Whether nothing is left to say about unpacking. */
+    this.told = !this.unpacks;
   }
 
   async send(frame) {
     if (this.ended !== null) throw new StreamEnded(this.ended);
-    return this.link.send(encodeFrame(frame));
+    if (this.told || frame.kind === 'ping') return this.link.send(encodeFrame(frame));
+    // The side that connected says it after its first frame, which a host reads to tell a mux by.
+    await this.link.send(encodeFrame(frame));
+    this.tell();
+    return undefined;
+  }
+
+  tell() {
+    if (this.told || this.ended !== null) return;
+    this.told = true;
+    new Promise((resolve) => resolve(this.link.send(encodeFrame({ kind: 'takes', codings: DEFLATE })))).catch(() => {});
   }
 
   /** Whether the peer may open one more: a stream it has ended is not open, up to `maxEnded` of them. */
@@ -368,6 +468,11 @@ class Mux {
       return undefined;
     }
     if (frame.kind === 'pong') return undefined;
+    if (frame.kind === 'takes') {
+      this.peerTakes = (frame.codings & DEFLATE) !== 0;
+      return undefined;
+    }
+    if (frame.kind === 'packed' && !(this.unpacks && this.told)) return this.lost('protocol');
     const stream = this.streams.get(frame.stream);
     if (frame.kind === 'open') {
       if ((frame.stream % 2 === 1) !== this.peerIsOdd || frame.stream <= this.peerStream) return this.lost('protocol');
@@ -388,7 +493,7 @@ class Mux {
       this.pending.push(opened);
       this.accepting.wake();
     } else if (stream !== undefined) {
-      if (frame.kind === 'data' || frame.kind === 'more') this.part(stream, frame.body, frame.kind === 'data');
+      if (frame.kind === 'data' || frame.kind === 'more' || frame.kind === 'packed') this.part(stream, frame);
       else if (frame.kind === 'finish') {
         if (stream.ended === null) {
           if (stream.partialSize > 0) this.breakStream(stream);
@@ -405,8 +510,10 @@ class Mux {
     return undefined;
   }
 
-  part(stream, body, last) {
+  part(stream, { kind, body }) {
     if (stream.ended !== null) return;
+    const last = kind !== 'more';
+    const packed = kind === 'packed';
     // A sender may start a message only while it has credit, so what is held before a new one is under the window.
     const starting = stream.partialSize === 0;
     if (stream.partialSize + body.length > this.limits.maxMessage || (starting && stream.held >= stream.window) || stream.peerFinished) {
@@ -420,7 +527,7 @@ class Mux {
     }
     if (!last) return;
     if (starting) {
-      stream.incoming.push(body);
+      stream.incoming.push({ bytes: body, packed });
     } else {
       const whole = new Uint8Array(stream.partialSize);
       let at = 0;
@@ -430,18 +537,22 @@ class Mux {
       }
       stream.partial = [];
       stream.partialSize = 0;
-      stream.incoming.push(whole);
+      stream.incoming.push({ bytes: whole, packed });
     }
     stream.changed.wake();
   }
 
+  /** Also a stream already over, when what was left to read of it turns out not to unpack. */
   breakStream(stream) {
+    const tell = stream.ended === null;
     stream.incoming.length = 0;
     stream.partial.length = 0;
     stream.partialSize = 0;
     stream.held = 0;
     stream.end('broken');
-    this.send({ kind: 'close', stream: stream.id, reason: 'broken', text: '' }).catch(() => {});
+    stream.ended = 'broken';
+    stream.endedText = '';
+    if (tell) this.send({ kind: 'close', stream: stream.id, reason: 'broken', text: '' }).catch(() => {});
   }
 
   lost(why) {
@@ -475,6 +586,7 @@ export function createMux(link, { side, limits = {}, first } = {}) {
   const mux = new Mux(link, side, { ...DEFAULT_LIMITS, ...limits });
   link.onMessage((message) => mux.take(message));
   link.onClose(() => mux.lost('done'));
+  if (side === 'answered') mux.tell();
   if (first !== undefined) mux.take(first);
   if (mux.limits.heartbeat) mux.startHeartbeat(mux.limits.heartbeat);
   return {

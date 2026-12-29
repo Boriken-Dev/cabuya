@@ -139,6 +139,7 @@ final class _CallBudget {
 }
 
 /// Opens [protocol] with [metadata], sends one question, and finishes sending.
+/// [packFrom] is the stream's [MuxStream.packFrom], for the question: the answering side asks for itself.
 /// The deadline starts after the open. For example:
 ///
 /// ```dart
@@ -151,6 +152,7 @@ Future<Answer> ask(
   Uint8List question, {
   Uint8List? metadata,
   AskLimits limits = const AskLimits(),
+  int? packFrom,
 }) async {
   limits._validate();
   final MuxStream stream;
@@ -159,6 +161,7 @@ Future<Answer> ask(
   } catch (error) {
     throw _callFailure(error, null);
   }
+  stream.packFrom = packFrom;
   final budget = _CallBudget(limits.timeout, (_) => stream.close());
   try {
     await budget.step(() => stream.send(question));
@@ -260,11 +263,14 @@ final class Answer {
 }
 
 /// Reads a bounded question and its finish, invokes [handler], and closes the stream when the handler leaves.
+/// [packFrom] sets the stream's [MuxStream.packFrom], for the parts; without it the stream keeps what it had.
 Future<T> answer<T>(
   MuxStream stream,
   FutureOr<T> Function(Uint8List question, Answerer reply) handler, {
   AskLimits limits = const AskLimits(),
+  int? packFrom,
 }) async {
+  if (packFrom != null) stream.packFrom = packFrom;
   final reply = Answerer._(stream);
   try {
     limits._validate();

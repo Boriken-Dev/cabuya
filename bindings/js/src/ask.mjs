@@ -116,16 +116,18 @@ class Budget {
 
 /**
  * Opens a stream, sends one Uint8Array, and finishes the sending half. `timeout` is in milliseconds from the open.
+ * `packFrom` is the stream's, for the question: the answering side asks for itself.
  * The returned answer provides `nextPart()`, `readAll()`, `cancel()`, and async iteration. Use one reader at a time.
  * For example, `const parts = await (await ask(mux, 'echo/1', bytes)).readAll()` collects a finished answer.
  */
-export async function ask(mux, protocol, question, { metadata, limits: options, signal } = {}) {
+export async function ask(mux, protocol, question, { metadata, limits: options, signal, packFrom = null } = {}) {
   const limits = limitsWith(options);
   let stream;
   const budget = new Budget(limits.timeout, signal, () => stream?.close());
   try {
     await budget.step(async () => {
       stream = await mux.open(protocol, metadata);
+      stream.packFrom = packFrom;
       if (budget.error) stream.close();
     });
     budget.start();
@@ -202,8 +204,10 @@ class Answer {
  * Reads exactly one bounded question and its finish from an accepted stream, then calls `handler(question, reply)`.
  * Await `reply.send(part)` for each part, then `reply.finish()`, or call `reply.refuse(text)`. Returning closes the stream.
  * `reply.givenUp` is a flag. `reply.whenGivenUp` resolves with that flag on termination, including link loss.
+ * `packFrom` sets the stream's, for the parts; without it the stream keeps what it had.
  */
-export async function answer(stream, handler, { limits: options } = {}) {
+export async function answer(stream, handler, { limits: options, packFrom } = {}) {
+  if (packFrom !== undefined) stream.packFrom = packFrom;
   const reply = new Answerer(stream);
   try {
     const limits = limitsWith(options);
