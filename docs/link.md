@@ -20,6 +20,8 @@ The proof is one of two methods, chosen per endpoint and never negotiated on a c
 An identity is a key of one method, and is never used by the other. A new one is `noise`'s unless another is named; one that exists keeps its method, so a `webcrypto` peer paired before stays paired until a person moves it: a new `noise` identity, then pairing again, since a peer id names a key of one type. 
 Each record of a session is longer than its message by what its method adds: 17 bytes under `webcrypto`; under `noise` 19 bytes for every 65,518 bytes of message or part of it, so 19 up to 65,518 and 4,883 at 16 MiB. A transport's frame limit is set from that length, never from the message's.
 
+Under the streams, the message a record holds is one frame: at most one part of a stream's message and 5 bytes of header, so 65,541 bytes with the default 64 KiB part. Both ends' limits have to take the record of that, not of 64 KiB. Rust, JavaScript and Dart give the number (`Limits::largest_frame`, `largestFrame`, `MuxLimits.largestFrame`).
+
 ## Frames
 
 Each message on the link is one frame:
