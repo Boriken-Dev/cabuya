@@ -32,6 +32,15 @@ export const DEFAULT_LIMITS = Object.freeze({
   maxOpensPerMinute: 600,
 });
 
+/**
+ * The longest frame of a message a mux with these limits puts on its link: maxFrame and the frame's header. Whatever carries the
+ * mux has to take a message this long, both ways. A sealed session's limit counts records, so there it is this and what the
+ * session's method adds to a message.
+ */
+export function largestFrame(limits = {}) {
+  return (limits.maxFrame ?? DEFAULT_LIMITS.maxFrame) + HEADER;
+}
+
 /** A protocol token: printable ASCII with no spaces, commas or equals signs, so it can go in a DNS-SD record as it is. */
 export function validProtocol(protocol) {
   return typeof protocol === 'string' && protocol.length > 0 && protocol.length <= MAX_PROTOCOL

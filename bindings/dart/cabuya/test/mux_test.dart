@@ -223,6 +223,22 @@ void main() {
     expect(message.every((byte) => byte == 9), isTrue);
   });
 
+  test('the longest frame of a long message is limits.largestFrame', () async {
+    expect(const MuxLimits().largestFrame, 64 * 1024 + 5);
+    const limits = MuxLimits(maxFrame: 1024);
+    var longest = 0;
+    final incoming = StreamController<Uint8List>();
+    final mux = Mux(
+      incoming: incoming.stream,
+      send: (message) async => longest = max(longest, message.length),
+      side: Side.dialed,
+      limits: limits,
+    );
+    final stream = await mux.open('long');
+    await stream.send(Uint8List(4106));
+    expect(longest, limits.largestFrame);
+  });
+
   test(
     'parts past the largest message end the stream, and data after finish breaks it',
     () async {

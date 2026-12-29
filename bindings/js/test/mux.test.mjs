@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 
-import { StreamEnded, createMux, decodeFrame, encodeFrame, startsMux, validProtocol } from '../src/mux.mjs';
+import { StreamEnded, createMux, decodeFrame, encodeFrame, largestFrame, startsMux, validProtocol } from '../src/mux.mjs';
 
 const vectors = JSON.parse(readFileSync(new URL('../../../vectors/mux.json', import.meta.url), 'utf8'));
 const unhex = (text) => Uint8Array.from(text.match(/../g) ?? [], (pair) => parseInt(pair, 16));
@@ -171,6 +171,8 @@ test('a long message arrives whole, cut into frames', async () => {
   const kinds = a.sent.map((frame) => decodeFrame(frame).kind);
   assert.deepEqual(kinds, ['open', 'credit', 'more', 'more', 'more', 'more', 'data']);
   assert.equal(decodeFrame(a.sent[1]).stream, 0, 'what this side unpacks, not credit');
+  assert.equal(Math.max(...a.sent.map((frame) => frame.length)), largestFrame({ maxFrame: 1024 }), 'what the link has to take');
+  assert.equal(largestFrame(), 64 * 1024 + 5);
   assert.equal(await Promise.race([incoming.receive(), Promise.resolve('nothing yet')]), 'nothing yet');
 });
 

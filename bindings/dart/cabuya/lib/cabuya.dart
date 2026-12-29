@@ -255,6 +255,11 @@ final class MuxLimits {
   final int maxPendingOpens;
   final int maxOpensPerMinute;
   final Heartbeat? heartbeat;
+
+  /// The longest frame of a message a mux with these limits puts on its link: [maxFrame] and the frame's header. Whatever
+  /// carries the mux has to take a message this long, both ways. A sealed session's limit counts records, so there it is
+  /// this and what the session's method adds to a message.
+  int get largestFrame => maxFrame + _header;
 }
 
 /// A stream ended other than in order, or was used after that.
