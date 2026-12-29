@@ -34,14 +34,13 @@ Each message on the link is one frame:
 | --- | --- | --- |
 | 0 | open | one byte, the token's length; a protocol token; metadata, the rest |
 | 1 | data | the last or only part of a message, never empty |
-| 2 | credit | a little-endian `u32`, never zero: bytes read |
+| 2 | credit | a little-endian `u32`, never zero: bytes read; on stream 0, which is no stream, the codings this side unpacks (below) |
 | 3 | close | one byte: 0 done, 1 refused, 2 broken, 3 superseded, 4 revoked; then a reason in UTF-8, at most 256 bytes, possibly empty |
 | 4 | ping | none, on stream 0 |
 | 5 | pong | none, on stream 0 |
 | 6 | more | a part of a message, with more to come, never empty |
 | 7 | finish | none: this side will send nothing more on the stream, and still reads |
-| 8 | takes | on stream 0, one byte: the codings this side unpacks, bit 0 raw deflate |
-| 9 | packed | the last or only part of a packed message, never empty (below) |
+| 8 | packed | the last or only part of a packed message, never empty (below) |
 
 A receiver MUST treat anything else as a peer not speaking this, and end the link.
 
@@ -65,19 +64,17 @@ A reader gets the same end of stream from a peer that sent `finish` and from a s
 
 A long message may cross the link packed with raw deflate (RFC 1951). The streams are where this is done: the records below them are sealed, and sealed bytes do not shrink.
 
-**`takes` says what a side unpacks.** Bit 0 is raw deflate, and a receiver ignores the bits it does not know. A body of another length, or a stream id other than 0, is not this frame. A side that unpacks sends it once, early, and a later one replaces the one before. The side that was connected to sends it when its mux starts. The side that connected never sends it as its first frame, by which a host tells a mux (below): it sends it right after its first `open`, or with its first answer to anything when it has opened nothing.
+**A `credit` on stream 0 says what a side unpacks.** No stream has id 0, so its number counts no bytes: it is a set of codings, one bit each, bit 0 raw deflate, and a receiver ignores the bits it does not know. It is never zero, as in any `credit`, so a side that unpacks nothing sends none. A side that unpacks sends it once, early, and a later one replaces the one before. The side that was connected to sends it when its mux starts. The side that connected never sends it as its first frame, by which a host tells a mux (below): it sends it right after its first `open`, or with its first answer to anything when it has opened nothing. A peer that does not know packed messages ignores this `credit`, as it ignores one for any stream it does not hold, and is sent no `packed`, so both kinds of peer can meet.
 
-**A `packed` frame ends a message as `data` does**, and the parts of that message together, its `more` frames and the `packed`, are the message's own length, a `u32`, little-endian, and then the message in raw deflate. Each message is packed by itself: nothing is kept from one to the next. A side sends `packed` only once it has read a `takes` with bit 0 from its peer, and waits for nothing: what it sends before then is plain. A `packed` that reaches a side that sent no `takes` ends the link.
+**A `packed` frame ends a message as `data` does**, and the parts of that message together, its `more` frames and the `packed`, are the message's own length, a `u32`, little-endian, and then the message in raw deflate. Each message is packed by itself: nothing is kept from one to the next. A side sends `packed` only once its peer has said it unpacks raw deflate, and waits for nothing: what it sends before then is plain. A `packed` that reaches a side that has not said it unpacks ends the link.
 
 **The receiver keeps it packed until it is read.** The window and the credit count the bytes that crossed the link, the length's four among them, so a full window of packed messages nobody reads takes a window of memory, not what it unpacks to. It is unpacked when the application takes it. Fewer than five bytes, a length of 0 or a length over the receiver's largest message breaks the stream before anything is unpacked. Unpacking stops as soon as more than the length has come out, and the stream is broken (`close`, `broken`) unless exactly that many bytes came out; the other streams go on. The parts as they cross are bounded by the largest message too. A decompressor that may unpack all it is given before any of it can be read, as a browser's may, is given the stream a small piece at a time, so that it does stop.
 
 A sender MUST send one whole deflate stream with nothing after it. A receiver MAY refuse bytes after the stream's end, or a stream that has given the whole length and has no end, and need not.
 
-**Packing is off until the sending side asks**, stream by stream: every message of at least a size it names, which it may change between two messages. A message goes as `data` unless the four bytes of its length and its deflate are together shorter than it, and so does everything to a peer that takes nothing, with no failure. `pack_from` in Rust (feature `pack`), `packFrom` in JavaScript and Dart. In a call (below) each side asks for what it sends.
+**Packing is off until the sending side asks**, stream by stream: every message of at least a size it names, which it may change between two messages. A message goes as `data` unless the four bytes of its length and its deflate are together shorter than it, and so does everything to a peer that has not said it unpacks, with no failure. `pack_from` in Rust (feature `pack`), `packFrom` in JavaScript and Dart. In a call (below) each side asks for what it sends.
 
 **When not to pack.** A packed message is shorter where it repeats itself, and the sealed record shows its length. So a secret packed in one message with text somebody else chose, a token beside a search query, can be guessed by watching how short each guess makes it: send such a message plain. What is compressed already, images, video, audio and archives, gains nothing and costs the time.
-
-A peer built before these two frames ends a link on them, so a host that must talk to one turns `takes` off (`takes_packed`, `takesPacked`).
 
 ## Delivery
 
@@ -163,7 +160,7 @@ A stream's data frames are the connection's bytes in order, with no framing of t
 
 ## Flow control
 
-Each direction of each stream starts with a window of credit, 1 MiB by default. Sending a message costs its size on the link in credit: for a packed one, its packed size. A sender MAY start a message only while its credit is above zero, so a message larger than the window still passes, one at a time. A receiver returns credit as the application reads, not as the link delivers. It MAY hold credit for bytes read back, as QUIC and HTTP/2 do, as long as it owes less than the stream's window: a sender then always has some credit once everything it sent has been read, which is all it needs to start a message. The Rust mux gives back what it owes once that reaches half the stream's window, or once the oldest of it has been owed for 2 ms while its reader calls `receive`. So a quick request answered on the same stream costs two frames, not four, a sender on a long path hears of room at most 2 ms later than with a frame for each message, and a peer whose streams start with a smaller window is never left waiting. Dart and JavaScript give it back at each message. A sender needs no change either way.
+Each direction of each stream starts with a window of credit, 1 MiB by default. Sending a message costs its size on the link in credit: for a packed one, its packed size. A sender MAY start a message only while its credit is above zero, so a message larger than the window still passes, one at a time. A receiver returns credit as the application reads, not as the link delivers. It MAY hold credit for bytes read back, as QUIC and HTTP/2 do, as long as it owes less than the stream's window: a sender then always has some credit once everything it sent has been read, which is all it needs to start a message. The Rust mux gives back what it owes once that reaches half the stream's window, or once the oldest of it has been owed for 2 ms while its reader calls `receive`. So a quick request answered on the same stream costs two frames, not four, a sender on a long path hears of room at most 2 ms later than with a frame for each message, and a peer whose streams start with a smaller window is never left waiting. Dart and JavaScript give it back at each message. A sender needs no change either way. A receiver ignores a `credit` for a stream it does not hold, such as one that crossed its `close` on the way, and one on stream 0 is no stream's credit (Packed messages).
 
 The initial window is not negotiated: both sides start a stream from it, so it is one setting for a deployment. A receiver that wants a stream wider grants credit beyond what it has read, as one `credit` frame, and raises the window it holds that stream to by the same amount, so the check below uses it. A sender counts credit without a cap below 2^32 - 1, so every implementation already accepts it and the peer needs no change. How far a stream may grow is the receiver's own `max_window`, since the receiver pays the memory. A receiver may also grow a stream by itself: while data arrives with none outstanding it sends a `ping`, counts the bytes that arrive until the `pong`, and if that is over two thirds of the stream's window doubles it, up to `max_window`. One stream moves at most its window per round trip, so on a long path this is what lifts it.
 
@@ -171,7 +168,7 @@ So a stream whose reader has stopped stalls only itself, and a receiver holds at
 
 ## Telling a link from a plain message
 
-After the proof, the side that connected speaks first. A first message whose first byte is 0 is an `open`, and the link has streams, so that side sends no `takes` before it. JSON never starts with a zero byte, so anything else is a peer speaking one JSON protocol directly, which keeps working. Nothing has to be agreed first, so this works through any proxy, on either transport, with no path to configure.
+After the proof, the side that connected speaks first. A first message whose first byte is 0 is an `open`, and the link has streams, so that side sends no `credit` on stream 0 before it. JSON never starts with a zero byte, so anything else is a peer speaking one JSON protocol directly, which keeps working. Nothing has to be agreed first, so this works through any proxy, on either transport, with no path to configure.
 
 ## Limits
 
