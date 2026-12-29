@@ -17,7 +17,7 @@ use coqui_builder::NonDefault;
 use coqui_peer::{Established, Framing, Handshake, KeyMaterial, PeerId, TrustStore};
 use coqui_peer_noise as noise;
 use coqui_peer_webcrypto as webcrypto;
-use coqui_transport::{Channel, Failure};
+use coqui_transport::{Capabilities, Channel, Failure};
 
 use crate::Error;
 
@@ -78,6 +78,20 @@ impl Method {
                 noise::record_length(message).saturating_add(parts.saturating_mul(NOISE_KEY_CHANGE))
             }
         }
+    }
+
+    /// The longest message whose [`Method::record_length`] fits in `record` bytes, and 0 when none does.
+    fn message_within(self, record: usize) -> usize {
+        let (mut fits, mut most) = (0, record);
+        while fits < most {
+            let middle = most - (most - fits) / 2;
+            if self.record_length(middle) <= record {
+                fits = middle;
+            } else {
+                most = middle - 1;
+            }
+        }
+        fits
     }
 
     /// The method a stored key belongs to, if it is one of these.
@@ -806,7 +820,10 @@ impl Opener {
 
 /// Runs the responder's side of the proof on `channel`, within `limit`, and gives a peer that proved itself `session_message`
 /// from before the last message of the proof goes out, so the peer's first message after that meets the new limit. Size
-/// `session_message` with [`Method::record_length`].
+/// `session_message` with [`Method::record_length`]: it is the channel's limit, so it counts records and not what is sealed
+/// in them. For a mux over the session it is at least `method.record_length(limits.largest_frame())` with the proof's
+/// [`Proof::method`] and the mux's [`Limits::largest_frame`](crate::mux::Limits::largest_frame); a smaller one refuses the
+/// mux's longer frames ([`Mux::frame_over_limit`](crate::mux::Mux::frame_over_limit)).
 ///
 /// # Errors
 ///
@@ -823,7 +840,8 @@ pub fn prove<M: coqui_peer::Method, C: Channel>(
 }
 
 /// [`prove`], as the side that connected. A peer that proves by another method ends the connection, which this reports as the
-/// channel failing.
+/// channel failing. `session_message` is sized as for [`prove`]: at least
+/// `method.record_length(limits.largest_frame())` under a mux ([`Limits::largest_frame`](crate::mux::Limits::largest_frame)).
 ///
 /// # Errors
 ///
@@ -1138,7 +1156,18 @@ impl<C: Channel> Channel for Sealed<'_, C> {
     /// [`Failure::NoProgress`] means this message was not taken, so send it again. A record has to go in the order it was sealed, so
     /// one the link cannot take yet is kept and goes before anything else: it is already this channel's to deliver, and is never sent
     /// as if it were another caller's message.
+    ///
+    /// [`Failure::Protocol`] for a message whose [`Method::record_length`] is over what the channel beneath says it takes, which
+    /// is refused before it is sealed: a sealed record that is never sent leaves a gap the peer ends the link on.
     fn send(&self, message: &[u8]) -> Result<(), Failure> {
+        if self
+            .channel()
+            .capabilities()
+            .max_send
+            .is_some_and(|limit| self.method.record_length(message.len()) > limit)
+        {
+            return Err(Failure::Protocol);
+        }
         let mut state = self.sealer.lock().unwrap_or_else(PoisonError::into_inner);
         self.flush(&mut state)?;
         let record = state.sealer.seal(message).map_err(|_| Failure::Protocol)?;
@@ -1229,6 +1258,20 @@ impl<C: Channel> Channel for Sealed<'_, C> {
     fn set_max_message(&self, bytes: usize) {
         self.channel()
             .set_max_message(self.method.record_length(bytes));
+    }
+
+    /// The channel beneath, with its limits as the longest messages whose records fit them. It has no datagrams: those are
+    /// outside the session.
+    fn capabilities(&self) -> Capabilities {
+        let under = self.channel().capabilities();
+        let mut sealed = Capabilities::new().carrier(under.carrier);
+        sealed.max_send = under
+            .max_send
+            .map(|record| self.method.message_within(record));
+        sealed.max_receive = under
+            .max_receive
+            .map(|record| self.method.message_within(record));
+        sealed
     }
 }
 
@@ -1647,6 +1690,19 @@ mod tests {
         assert_eq!(Method::WebCrypto.record_length(10), 27);
         // Noise adds 19 bytes per 65,518, and as much again for key changes: 9,766 at 16 MiB.
         assert_eq!(Method::Noise.record_length(MESSAGE), MESSAGE + 9_766);
+    }
+
+    #[test]
+    fn a_record_limit_gives_back_the_longest_message_that_fits_it() {
+        for method in Method::ALL {
+            // Around both sides of Noise's part of 65,518 bytes, where the overhead steps.
+            for message in [1, 65_517, 65_518, 65_519, 65_541, 16 * 1024 * 1024] {
+                let record = method.record_length(message);
+                assert_eq!(method.message_within(record), message);
+                assert_eq!(method.message_within(record - 1), message - 1);
+            }
+            assert_eq!(method.message_within(0), 0);
+        }
     }
 
     #[test]

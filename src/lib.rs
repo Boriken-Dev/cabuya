@@ -40,6 +40,13 @@ pub enum Error {
         /// This endpoint's.
         ours: auth::Method,
     },
+    /// A frame of the mux is over what the channel under it takes, so it was not sent. See [`mux::Mux::frame_over_limit`].
+    FrameOverLimit {
+        /// The frame's length.
+        frame: usize,
+        /// The longest message the channel says it takes. A sealed channel says what its records leave of the session's limit.
+        limit: usize,
+    },
 }
 
 impl fmt::Display for Error {
@@ -52,6 +59,10 @@ impl fmt::Display for Error {
             Self::OtherMethod { peer, ours } => write!(
                 f,
                 "the peer was not proven: the peer proves by {peer}, and this endpoint only by {ours}: a method is chosen per endpoint, never per connection"
+            ),
+            Self::FrameOverLimit { frame, limit } => write!(
+                f,
+                "a mux frame of {frame} bytes is over the channel's limit of {limit} bytes: the channel has to take Limits::largest_frame(), or Limits::max_frame has to be lower"
             ),
         }
     }

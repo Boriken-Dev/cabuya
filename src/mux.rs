@@ -11,7 +11,9 @@ use std::task::{Context, Poll, Waker};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
-use coqui_transport::{Channel, Failure};
+use coqui_transport::{Capabilities, Channel, Failure};
+
+use crate::Error;
 
 mod end_signal;
 pub use end_signal::EndSignal;
@@ -96,7 +98,8 @@ pub struct Limits {
     /// The largest message on a stream: what is sent before it is packed, and what arrives once it is unpacked.
     pub max_message: usize,
     /// The largest part of a message in one frame, so a long message cannot hold other streams up for as long as it takes. An
-    /// interrupt gets through between two parts of someone else's message.
+    /// interrupt gets through between two parts of someone else's message. A frame is this plus its header, so what the channel
+    /// under the mux has to take is [`Limits::largest_frame`], not this.
     pub max_frame: usize,
     /// The most metadata an `OPEN` carries.
     pub max_metadata: usize,
@@ -115,6 +118,17 @@ pub struct Limits {
 }
 
 impl Limits {
+    /// The longest frame of a message a mux with these limits puts on its link: `max_frame` and the frame's header. The channel
+    /// under the mux has to take a message this long, both ways. Over a sealed channel the session's limit counts records, so
+    /// it is at least `Method::record_length` of this.
+    ///
+    /// An `open` carries up to `max_metadata` and a protocol token, so with a `max_frame` smaller than those the channel has to
+    /// take them too.
+    #[must_use]
+    pub const fn largest_frame(&self) -> usize {
+        self.max_frame.saturating_add(HEADER)
+    }
+
     /// The most any stream's receive window may reach.
     const fn ceiling(&self) -> u32 {
         if self.max_window > self.window {
@@ -514,6 +528,8 @@ struct State {
     probing: bool,
     /// The peer's last `credit` on stream 0 says it unpacks.
     peer_unpacks: bool,
+    /// The last frame the channel refused for its length: that length, and the channel's limit.
+    over_limit: Option<(usize, usize)>,
     /// The tasks waiting for a stream to accept. All of them are woken for each, and those that find none come back here.
     acceptors: Vec<(Acceptor, Waker)>,
     next_acceptor: u64,
@@ -566,6 +582,22 @@ impl Shared {
             };
             let _ = control(channel, &unpacks);
         }
+    }
+
+    /// Notes a frame the channel refused for its length, which shows as [`Failure::Protocol`] from a channel whose limit is
+    /// under the frame. A channel that does not say its limit leaves nothing to note.
+    fn note_over_limit<C: Channel>(&self, channel: &C, frame: usize, failure: Failure) {
+        if failure == Failure::Protocol
+            && let Some(limit) = channel.capabilities().max_send
+            && frame > limit
+        {
+            self.lock().over_limit = Some((frame, limit));
+        }
+    }
+
+    fn frame_over_limit(&self) -> Option<Error> {
+        let over = self.lock().over_limit;
+        over.map(|(frame, limit)| Error::FrameOverLimit { frame, limit })
     }
 
     fn lost(&self, failure: Failure) {
@@ -711,6 +743,7 @@ fn shared(side: Side, limits: Limits) -> Arc<Shared> {
             last_heard: Instant::now(),
             probing: false,
             peer_unpacks: false,
+            over_limit: None,
             acceptors: Vec::new(),
             next_acceptor: 0,
         }),
@@ -865,15 +898,15 @@ impl<'c, C: Channel> Mux<'c, C> {
                 .insert(stream, StreamState::new(protocol.to_owned(), limits.window));
             stream
         };
-        let sent = control(
-            self.hold.channel(),
-            &Frame::Open {
-                stream,
-                protocol: protocol.to_owned(),
-                metadata: metadata.to_vec(),
-            },
-        );
-        if let Err(failure) = sent {
+        let open = Frame::Open {
+            stream,
+            protocol: protocol.to_owned(),
+            metadata: metadata.to_vec(),
+        }
+        .encode();
+        if let Err(failure) = send_within(self.hold.channel(), &open, CONTROL_WAIT) {
+            self.shared
+                .note_over_limit(self.hold.channel(), open.len(), failure);
             // The peer never heard of it, so it must not count against the limits here. Its id is not reused, and ids may skip.
             self.shared.lock().streams.remove(&stream);
             return Err(failure);
@@ -969,6 +1002,16 @@ impl<'c, C: Channel> Mux<'c, C> {
             }
         };
         core::future::poll_fn(|context| self.poll_accept_as(waiting.who, context)).await
+    }
+
+    /// The last frame of this link that the channel refused because it is over the channel's limit, as
+    /// [`Error::FrameOverLimit`] with both lengths, or `None` when there has been none. The call that sent it answered
+    /// [`Failure::Protocol`], nothing of its message was sent, and the link stays up. It says so only over a channel whose
+    /// [`Channel::capabilities`] gives its limit, and only for this side's sends: a peer whose channel cannot read a frame of
+    /// this side's ends the link with [`Failure::Protocol`] and no more.
+    #[must_use]
+    pub fn frame_over_limit(&self) -> Option<Error> {
+        self.shared.frame_over_limit()
     }
 
     /// Whether the link is up, and if not since when.
@@ -1545,6 +1588,12 @@ pub trait LinkStream: Channel {
         None
     }
 
+    /// See [`Stream::frame_over_limit`]. A carrier with no frames of its own answers `None`, which is what this says unless it
+    /// is overridden.
+    fn frame_over_limit(&self) -> Option<Error> {
+        None
+    }
+
     /// As [`Channel::send`], waiting at most `wait` for room: [`Failure::NoProgress`] means the message was not taken and may be
     /// sent again. A carrier with no shorter wait than its own answers as `send` does, which is what this says unless it is
     /// overridden.
@@ -1593,6 +1642,10 @@ impl<C: Channel> LinkStream for Stream<'_, C> {
 
     fn close_with(&self, reason: CloseReason, text: &str) {
         Stream::close_with(self, reason, text);
+    }
+
+    fn frame_over_limit(&self) -> Option<Error> {
+        Stream::frame_over_limit(self)
     }
 
     fn end(&self) -> Option<StreamEnd> {
@@ -1681,6 +1734,13 @@ impl<C: Channel> Stream<'_, C> {
         if let Some(entry) = self.shared.lock().streams.get_mut(&self.id) {
             entry.pack_from = least;
         }
+    }
+
+    /// As [`Mux::frame_over_limit`], for the link this stream is on: what a send that answered [`Failure::Protocol`] asks to
+    /// tell a channel limit under the mux's frames from any other cause.
+    #[must_use]
+    pub fn frame_over_limit(&self) -> Option<Error> {
+        self.shared.frame_over_limit()
     }
 
     /// Widens what the peer may have in flight on this stream by `bytes`, up to [`Limits::max_window`], with one credit frame for
@@ -1892,6 +1952,7 @@ impl<C: Channel> Stream<'_, C> {
                 (false, _) => send_within(channel, &frame, PART_WAIT),
             };
             if let Err(failure) = sent {
+                self.shared.note_over_limit(channel, frame.len(), failure);
                 if first && let Some(entry) = self.shared.lock().streams.get_mut(&self.id) {
                     // Not sent, so a caller who tries again is not charged twice.
                     entry.credit = entry
@@ -2063,6 +2124,12 @@ impl<C: Channel> Channel for Stream<'_, C> {
     /// Whatever carries the link: the stream waits on the mux and not on the channel.
     fn can_wake(&self) -> bool {
         true
+    }
+
+    /// The mux's `max_message`, both ways: what a mux over this stream is held to.
+    fn capabilities(&self) -> Capabilities {
+        let max = self.shared.limits.max_message;
+        Capabilities::new().limits(max, max)
     }
 }
 

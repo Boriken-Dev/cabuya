@@ -223,6 +223,9 @@ fn until_recheck(running: bool, since: Duration, recheck: Duration) -> Option<Du
 }
 
 /// Serves a link until it ends: `channel` has already proved `peer`. `first`, if given, is a message already read from it.
+///
+/// `channel` has to take `options.limits.largest_frame()` bytes in one message ([`Limits::largest_frame`]). A sealed channel
+/// does when the session was proved with at least `Method::record_length` of that as its message limit.
 pub fn serve<C: Channel>(
     channel: &C,
     side: Side,
@@ -236,6 +239,7 @@ pub fn serve<C: Channel>(
 
 /// As [`serve`], with `opener` running on a thread of its own, for a host that also opens streams to this peer. The link is served
 /// until it ends whether or not `opener` has returned, so `opener` watches [`Mux::link_state`] rather than ending the link.
+/// `channel` takes [`Limits::largest_frame`] bytes, as for [`serve`].
 pub fn serve_with<'c, C: Channel>(
     channel: &'c C,
     side: Side,
@@ -498,6 +502,10 @@ impl<C: Channel> Channel for Prefilled<'_, C> {
 
     fn set_max_message(&self, bytes: usize) {
         self.channel.set_max_message(bytes);
+    }
+
+    fn capabilities(&self) -> coqui_transport::Capabilities {
+        self.channel.capabilities()
     }
 }
 

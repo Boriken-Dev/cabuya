@@ -101,5 +101,9 @@ name = "shared"
 required-features = ["sealed"]
 
 [[test]]
+name = "session_limit"
+required-features = ["sealed"]
+
+[[test]]
 name = "packed"
 required-features = ["pack"]
