@@ -23,11 +23,14 @@ use guamo::dialect::{Dialect, HostRule, OptionKind, RestValue, Standard, Undecla
 
 #[cfg(feature = "sealed")]
 mod connect;
+#[cfg(feature = "serial")]
+mod line;
 #[cfg(any(
     feature = "tcp",
     feature = "pipe",
     feature = "websocket",
-    feature = "webtransport"
+    feature = "webtransport",
+    feature = "serial"
 ))]
 mod listen;
 #[cfg(feature = "webtransport")]
@@ -45,7 +48,8 @@ pub use connect::{ConnectError, Connected, Proving, connect};
     feature = "tcp",
     feature = "pipe",
     feature = "websocket",
-    feature = "webtransport"
+    feature = "webtransport",
+    feature = "serial"
 ))]
 pub use listen::{Arrival, Ender, ListenError, ListenEvent, Listener, Listening, Origins, Told};
 #[cfg(feature = "webtransport")]

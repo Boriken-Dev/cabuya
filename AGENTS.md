@@ -426,7 +426,7 @@ pub fn connect(address: &Address, opening: &Opening, proof: &Proof, proving: &Pr
 #[non_exhaustive] pub struct Connected { pub channel: Box<dyn Channel>, pub session: Session, pub peer: PeerId }   // then Sealed::new(&channel, session) or Sealed::owning(channel, session)
 #[non_exhaustive] pub enum ConnectError { NoTrust(Error), Open(OpenError), Proof(Error) }
 
-// with `tcp`, `pipe`, `websocket` or `webtransport`
+// with `tcp`, `pipe`, `websocket`, `webtransport` or `serial`
 #[non_exhaustive] pub struct Listening { pub carriers: Carriers, pub limits: ChannelLimits, pub sockets: Option<PathBuf>, pub socket_mode: Option<u32>, pub remote_clients: bool, pub origins: Origins, pub certificate: Option<(PathBuf, PathBuf)>, pub made: MadeSettings /* webtransport */, pub mtu: Mtu /* webtransport */, pub told: Told }   // Clone, Default
 #[non_exhaustive] pub enum Origins { None /* default */, These(Vec<String>), Any }
 #[non_exhaustive] pub struct MadeSettings { pub keep: Option<(Arc<dyn Storage>, String)> /* coqui_peer::storage; the record's name */, pub valid_for: Duration /* 13 days */, pub backdate: Duration /* 1 h */ }   // Clone, Debug (shows no key), Default
@@ -435,7 +435,7 @@ pub fn Listener::accept(&self, wait: Duration) -> io::Result<Option<Arrival>>   
 pub const fn Arrival::source(&self) -> Option<SocketAddr>; pub const fn Arrival::program(&self) -> Option<&OsIdentity> /* pipe */; pub fn Arrival::open(self) -> Result<Box<dyn Channel>, Failure>   // Cancelled once its Ender ended it
 pub fn Arrival::ender(&self) -> Ender; pub fn Ender::end(&self)   // Ender: Clone. Ends the connection from any thread, before, during or after open; does not wait
 #[non_exhaustive] pub enum ListenError { NotTaken(Carrier), OneEnd(Carrier), Settings(String), Bind(String) }
-#[non_exhaustive] pub enum ListenEvent { NotTaken(String), OutOfResources(String), CertificateRenewed(String), CertificateNotMade(String) }; pub fn Told::new(impl Fn(&ListenEvent) + Send + Sync + 'static) -> Told   // Default: nobody
+#[non_exhaustive] pub enum ListenEvent { NotTaken(String), OutOfResources(String), CertificateRenewed(String), CertificateNotMade(String), LineLost(String) /* told once until it opens again */ }; pub fn Told::new(impl Fn(&ListenEvent) + Send + Sync + 'static) -> Told   // Default: nobody
 
 // with `websocket` or `webtransport`
 #[non_exhaustive] pub struct ServerTrust { pub roots: Vec<PathBuf>, pub pins: Vec<PeerId>, pub clock_skew: Duration }; pub fn ServerTrust::pin(&mut self, text: &str) -> Result<(), PinError>
@@ -449,6 +449,7 @@ pub fn Arrival::ender(&self) -> Ender; pub fn Ender::end(&self)   // Ender: Clon
 - `serial` opens a device and `stdio` starts a program, so an address that came from elsewhere reaches neither unless `carriers` names them. The check comes before any name is resolved.
 - `pipe://NAME` on Unix is looked up in `sockets`, which the caller gives: nothing is read from the environment. Without it a name is `Settings`.
 - Streams of bytes (TCP, pipe, `stdio`) carry each message after its length, `u32` big-endian; a serial line uses COBS with a check of each frame.
+- Listening on a serial line opens it, and only when `carriers` names `Serial`. Nobody arrives there: `accept` hands its channel over once, at once, and again when that arrival and its channel are dropped, so silence on it is no failure and a time limit for the unproven does not suit it. A line that goes away is `LineLost`, and the listener tries on. `stdio` is `ListenError::OneEnd`.
 - A page of a browser is let in only from an origin that `origins` lists. A program sends none and is not asked.
 - `webtransport` without `certificate` makes its own and callers pin its hash. Give `made.keep` a storage and a record's name (`Some((Arc::new(storage), "certificate.pem".to_owned()))`; for a file, the two that `Folder::of_file(path)?` gives, with coqui-peer's `folder`), or the hash changes at every start; it changes anyway when `valid_for / 2` is left of the certificate by its own dates, and `Told` hears the new one. A record that is no certificate is written over. A storage that fails is `ListenError::Settings` from `bind`, and `CertificateNotMade` when renewing, where the old certificate goes on.
 - `accept` returns before a TLS or WebSocket handshake: call `Arrival::open` on the connection's own thread. One connection that fails, and running out of descriptors, go to `Told` and the listener goes on. Over a WebSocket and WebTransport a listener that failed cannot be told from one bad connection: `accept` answers no error, and `NotTaken` comes again and again.

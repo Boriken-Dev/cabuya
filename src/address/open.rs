@@ -606,7 +606,7 @@ fn either(
 }
 
 #[cfg(feature = "serial")]
-fn serial(
+pub(super) fn serial(
     device: &str,
     options: &super::SerialOptions,
     limits: &ChannelLimits,

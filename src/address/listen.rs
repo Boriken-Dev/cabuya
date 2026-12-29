@@ -20,8 +20,7 @@ const POLL: Duration = Duration::from_millis(20);
 #[derive(Debug, Clone, Default)]
 #[non_exhaustive]
 pub struct Listening {
-    /// The carriers taken. Default [`Carriers::default`]. A serial line and a program have one other end each: they are opened, never
-    /// listened on.
+    /// The carriers taken. Default [`Carriers::default`], so a serial line only by name. A program is opened, never listened on.
     pub carriers: Carriers,
     /// What each channel holds.
     pub limits: ChannelLimits,
@@ -83,6 +82,9 @@ pub enum ListenEvent {
     CertificateRenewed(String),
     /// The certificate was due and another could not be made, for this reason. The old one goes on.
     CertificateNotMade(String),
+    /// The serial line does not open, for this reason: it was unplugged, or another program holds it. The listener goes on trying and
+    /// says so again only after the line has opened.
+    LineLost(String),
 }
 
 /// Who hears a listener's events: nobody by default. It is called on the thread the event happened on and should not wait.
@@ -158,6 +160,8 @@ enum Bound {
         Box<coqui_transport_web::webtransport::Listener>,
         Certificate,
     ),
+    #[cfg(feature = "serial")]
+    Serial(super::line::Line),
 }
 
 #[cfg(feature = "webtransport")]
@@ -186,6 +190,9 @@ impl fmt::Debug for Listener {
 impl Listener {
     /// Listens on `address`. A port of 0 is one the system picks: [`address`](Self::address) then says which. A WebSocket or
     /// WebTransport listener serves whatever path a caller asks for, so an address with a path or a query is refused.
+    ///
+    /// A serial line has one other end and nobody arrives on it: it is opened here, and [`accept`](Self::accept) hands over its
+    /// channel, one at a time.
     ///
     /// # Errors
     ///
@@ -273,6 +280,16 @@ impl Listener {
                 let at = at_socket("webtransport", carrier, listener.local_addr())?;
                 (Bound::WebTransport(Box::new(listener), certificate), at)
             }
+            #[cfg(feature = "serial")]
+            Place::Serial { device, options } => {
+                let (device, options, limits) = (device.clone(), *options, listening.limits);
+                let line = super::line::Line::new(move || {
+                    super::open::serial(&device, &options, &limits)
+                        .map(|channel| Box::new(channel) as Box<dyn Channel>)
+                })
+                .map_err(|error| ListenError::Bind(error.to_string()))?;
+                (Bound::Serial(line), address.clone())
+            }
             #[allow(unreachable_patterns)]
             _ => return Err(ListenError::OneEnd(carrier)),
         };
@@ -306,6 +323,9 @@ impl Listener {
 
     /// The next connection, or `None` when none came within `wait` or one was let go. It returns before the carrier's own handshake,
     /// so a slow caller holds up nobody else: run [`Arrival::open`] on the connection's own thread.
+    ///
+    /// A serial line comes once, whether or not anybody is at its other end, and again when the last [`Arrival`] and the channel it
+    /// opened are dropped. Silence on it is no failure: it only means that nobody asks yet.
     ///
     /// # Errors
     ///
@@ -364,6 +384,14 @@ impl Listener {
                 )),
                 Err(failure) => self.let_go(failure, wait),
             }),
+            #[cfg(feature = "serial")]
+            Bound::Serial(line) => Ok(match line.next(wait) {
+                Ok(channel) => channel.map(|channel| Arrival::opened(channel, None)),
+                Err(error) => {
+                    self.told.tell(&ListenEvent::LineLost(error.to_string()));
+                    None
+                }
+            }),
         }
     }
 
@@ -374,16 +402,7 @@ impl Listener {
         source: Option<SocketAddr>,
     ) -> Option<Arrival> {
         match channel {
-            Ok(channel) => {
-                let channel: Arc<Box<dyn Channel>> = Arc::new(Box::new(channel));
-                Some(Arrival {
-                    source,
-                    #[cfg(feature = "pipe")]
-                    program: None,
-                    ender: Ender::new(Stage::Open(Arc::downgrade(&channel))),
-                    step: Step::Ready(channel),
-                })
-            }
+            Ok(channel) => Some(Arrival::opened(Arc::new(Box::new(channel)), source)),
             Err(error) => {
                 self.told.tell(&ListenEvent::NotTaken(error.to_string()));
                 None
@@ -434,7 +453,7 @@ pub struct Arrival {
 }
 
 enum Step {
-    #[cfg(any(feature = "tcp", feature = "pipe"))]
+    #[cfg(any(feature = "tcp", feature = "pipe", feature = "serial"))]
     Ready(Arc<Box<dyn Channel>>),
     #[cfg(feature = "websocket")]
     WebSocket(Box<coqui_transport_web::websocket::Pending>),
@@ -579,6 +598,18 @@ impl fmt::Debug for Arrival {
 }
 
 impl Arrival {
+    /// One whose carrier has no handshake.
+    #[cfg(any(feature = "tcp", feature = "pipe", feature = "serial"))]
+    fn opened(channel: Arc<Box<dyn Channel>>, source: Option<SocketAddr>) -> Self {
+        Self {
+            source,
+            #[cfg(feature = "pipe")]
+            program: None,
+            ender: Ender::new(Stage::Open(Arc::downgrade(&channel))),
+            step: Step::Ready(channel),
+        }
+    }
+
     #[cfg(any(feature = "websocket", feature = "webtransport"))]
     fn from_web(source: SocketAddr, handshake: coqui_transport_web::Cancel, step: Step) -> Self {
         Self {
@@ -590,7 +621,7 @@ impl Arrival {
         }
     }
 
-    /// Where it came from; `None` for a pipe, whose clients have no address.
+    /// Where it came from; `None` for a pipe, whose clients have no address, and for a serial line.
     #[must_use]
     pub const fn source(&self) -> Option<SocketAddr> {
         self.source
@@ -619,7 +650,7 @@ impl Arrival {
         // A build with one kind of carrier has one kind of step.
         #[allow(clippy::infallible_destructuring_match)]
         let channel: Arc<Box<dyn Channel>> = match self.step {
-            #[cfg(any(feature = "tcp", feature = "pipe"))]
+            #[cfg(any(feature = "tcp", feature = "pipe", feature = "serial"))]
             Step::Ready(channel) => channel,
             #[cfg(feature = "websocket")]
             Step::WebSocket(pending) => Arc::new(Box::new(pending.handshake()?)),
@@ -777,5 +808,91 @@ mod tests {
             Blame::Connection
         );
         assert_eq!(blame(&io::ErrorKind::InvalidInput.into()), Blame::Listener);
+    }
+}
+
+#[cfg(all(test, feature = "serial"))]
+mod line_tests {
+    use super::*;
+    use coqui_transport::memory;
+    use std::sync::mpsc;
+
+    /// A line whose far ends `plugged` holds, which opens as often as `times` says.
+    fn line(
+        times: usize,
+    ) -> (
+        Listener,
+        Arc<Mutex<Vec<memory::Stream>>>,
+        mpsc::Receiver<ListenEvent>,
+    ) {
+        let plugged = Arc::new(Mutex::new(Vec::new()));
+        let far = Arc::clone(&plugged);
+        let line = super::super::line::Line::new(move || {
+            let mut far = far.lock().unwrap();
+            if far.len() == times {
+                return Err(io::Error::other("it was pulled out"));
+            }
+            let (near, other) = memory::pipe(1 << 12);
+            far.push(other);
+            super::super::open::stream(near, &ChannelLimits::default())
+                .map(|channel| Box::new(channel) as Box<dyn Channel>)
+        });
+        let (tell, told) = mpsc::channel();
+        let listener = Listener {
+            bound: Bound::Serial(line.unwrap()),
+            address: Address::parse("serial://COM3").unwrap(),
+            #[cfg(any(feature = "tcp", feature = "pipe"))]
+            limits: ChannelLimits::default(),
+            told: Told::new(move |event| drop(tell.send(event.clone()))),
+        };
+        (listener, plugged, told)
+    }
+
+    #[test]
+    fn a_line_is_handed_over_once_at_a_time_and_opened_again() {
+        let (listener, plugged, told) = line(2);
+        let (soon, long) = (Duration::from_millis(1), Duration::from_secs(20));
+        let first = listener.accept(soon).unwrap().expect("the line");
+        assert!(first.source().is_none());
+        assert!(listener.accept(soon).unwrap().is_none(), "not opened yet");
+        let channel = first.open().unwrap();
+        assert!(listener.accept(soon).unwrap().is_none(), "it is in use");
+        drop(channel);
+
+        let second = listener.accept(long).unwrap().expect("it is free again");
+        assert_eq!(plugged.lock().unwrap().len(), 2);
+        let ender = second.ender();
+        let channel = second.open().unwrap();
+        ender.end();
+        assert!(
+            !matches!(channel.receive(Some(long)), Ok(Some(_))),
+            "it was ended"
+        );
+        assert!(channel.is_closed());
+        drop(channel);
+
+        // The thread that closes it may hold it a moment longer.
+        let until = std::time::Instant::now() + long;
+        while told.try_recv() != Ok(ListenEvent::LineLost("it was pulled out".to_owned())) {
+            assert!(std::time::Instant::now() < until);
+            assert!(listener.accept(soon).unwrap().is_none(), "it is not there");
+        }
+        assert!(listener.accept(soon).unwrap().is_none());
+        assert!(told.try_recv().is_err(), "it is told once");
+    }
+
+    #[test]
+    fn a_line_is_listened_on_only_when_the_caller_names_it_and_it_is_there() {
+        let address = Address::parse("serial://no-such-line-here").unwrap();
+        let mut listening = Listening::default();
+        assert!(matches!(
+            Listener::bind(&address, &listening),
+            Err(ListenError::NotTaken(Carrier::Serial))
+        ));
+        listening.carriers = Carriers::of([Carrier::Serial]);
+        assert!(matches!(
+            Listener::bind(&address, &listening),
+            Err(ListenError::Bind(_))
+        ));
     }
 }
