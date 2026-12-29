@@ -16,6 +16,7 @@ use cabuya::Error;
 use cabuya::auth::{Identity, Method, Proof, Sealed, Trust, prove, prove_out};
 use cabuya::pairing;
 use coqui_peer::TrustStore;
+use coqui_peer::storage::Memory;
 use coqui_transport::{Channel, Failure};
 
 const SHORT: Duration = Duration::from_secs(20);
@@ -60,26 +61,8 @@ fn wires() -> (Wire, Wire) {
     )
 }
 
-struct Dir(PathBuf);
-
-impl Dir {
-    fn new(name: &str) -> Self {
-        let dir =
-            std::env::temp_dir().join(format!("cabuya-pairing-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        Self(dir)
-    }
-
-    fn store(&self, name: &str) -> TrustStore {
-        TrustStore::open(&self.0.join(name)).unwrap()
-    }
-}
-
-impl Drop for Dir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
+fn store() -> TrustStore {
+    TrustStore::open(Memory::default())
 }
 
 fn accepted_methods(store: &TrustStore) -> Vec<String> {
@@ -95,12 +78,11 @@ fn accepted_methods(store: &TrustStore) -> Vec<String> {
 fn a_pin_pairs_under_each_method_and_the_pinned_link_then_proves_by_it() {
     let _deadline = common::within(120);
     for method in Method::ALL {
-        let dir = Dir::new(method.name());
         let (server, client) = (
             Identity::generate(method).unwrap(),
             Identity::generate(method).unwrap(),
         );
-        let (server_store, client_store) = (dir.store("server"), dir.store("client"));
+        let (server_store, client_store) = (store(), store());
         let desk = pairing::desk().unwrap();
         let pin = desk.show_pin().unwrap().pin;
         let (near, far) = wires();
@@ -153,12 +135,11 @@ fn a_joiner_of_the_other_method_is_refused_and_nobody_is_stored() {
         (Method::WebCrypto, Method::Noise),
         (Method::Noise, Method::WebCrypto),
     ] {
-        let dir = Dir::new(&format!("{joining}-{responding}"));
         let (server, client) = (
             Identity::generate(responding).unwrap(),
             Identity::generate(joining).unwrap(),
         );
-        let (server_store, client_store) = (dir.store("server"), dir.store("client"));
+        let (server_store, client_store) = (store(), store());
         let desk = pairing::desk().unwrap();
         let pin = desk.show_pin().unwrap().pin;
         let (near, far) = wires();
@@ -185,10 +166,9 @@ fn a_joiner_of_the_other_method_is_refused_and_nobody_is_stored() {
 #[test]
 fn a_silent_noise_joiner_is_sent_away_within_the_responders_limit() {
     let _deadline = common::within(120);
-    let dir = Dir::new("silent");
     let server = Identity::generate(Method::Noise).unwrap();
     let client = Identity::generate(Method::Noise).unwrap();
-    let store = dir.store("server");
+    let store = store();
     let desk = pairing::desk().unwrap();
     let _shown = desk.show_pin().unwrap();
     let (near, far) = wires();
@@ -319,9 +299,8 @@ fn the_javascript_module_pairs_by_pin_with_a_rust_responder_then_proves_by_noise
     let Some((node, module)) = noise_module() else {
         return;
     };
-    let dir = Dir::new("js");
     let server = Identity::generate(Method::Noise).unwrap();
-    let store = dir.store("server");
+    let store = store();
     let desk = pairing::desk().unwrap();
     let pin = desk.show_pin().unwrap().pin;
     let (mut child, stdio) = start_joiner(&node, &module, "right");
@@ -361,9 +340,8 @@ fn the_javascript_module_with_a_wrong_pin_pairs_nobody() {
     let Some((node, module)) = noise_module() else {
         return;
     };
-    let dir = Dir::new("js-wrong");
     let server = Identity::generate(Method::Noise).unwrap();
-    let store = dir.store("server");
+    let store = store();
     let desk = pairing::desk().unwrap();
     let pin = desk.show_pin().unwrap().pin;
     let (mut child, stdio) = start_joiner(&node, &module, "wrong");
@@ -390,11 +368,10 @@ fn failing(why: &str) -> pairing::Job<String> {
 #[test]
 fn the_wait_returns_the_first_pairing_and_reports_each_failed_attempt() {
     let _deadline = common::within(120);
-    let dir = Dir::new("wait");
     let server = Identity::generate(Method::DEFAULT).unwrap();
     let client = Identity::generate(Method::DEFAULT).unwrap();
     let client_id = client.peer_id().to_string();
-    let (server_store, client_store) = (Arc::new(dir.store("server")), dir.store("client"));
+    let (server_store, client_store) = (Arc::new(store()), store());
     let desk = pairing::desk().unwrap();
     let pin = desk.show_pin().unwrap().pin;
     let (near, far) = wires();

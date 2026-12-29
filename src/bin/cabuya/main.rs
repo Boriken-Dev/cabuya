@@ -161,7 +161,7 @@ fn run(cli: Cli) -> Result<u8, String> {
             grants::add(&home.grants(grants_file), peer, &tokens).map(|()| 0)
         }
         Command::Revoke { peer, tokens } => {
-            grants::revoke(&home.grants(grants_file), &home.served()?, peer, &tokens).map(|()| 0)
+            grants::revoke(&home.grants(grants_file), &home.served(), peer, &tokens).map(|()| 0)
         }
         Command::Connect(args) => {
             let wanted = match (args.target, args.stream) {

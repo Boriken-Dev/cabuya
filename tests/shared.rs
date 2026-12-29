@@ -4,7 +4,6 @@
 
 mod common;
 
-use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel as queue};
 use std::thread;
@@ -15,6 +14,7 @@ use cabuya::auth::{Identity, Method, Proof, Sealed, Trust, prove_out};
 use cabuya::pairing::{self, Answered, PairingHost};
 use coqui_peer::TrustStore;
 use coqui_peer::pair::{CodeAlphabet, DeskLimits, PairingDesk, PairingOptions, Pin};
+use coqui_peer::storage::Memory;
 use coqui_transport::{Channel, Failure};
 
 const SHORT: Duration = Duration::from_secs(20);
@@ -58,38 +58,20 @@ fn wires() -> (Wire, Wire) {
     )
 }
 
-struct Dir(PathBuf);
-
-impl Dir {
-    fn new(name: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("cabuya-shared-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        Self(dir)
-    }
-
-    fn store(&self, name: &str) -> TrustStore {
-        TrustStore::open(&self.0.join(name)).unwrap()
-    }
-}
-
-impl Drop for Dir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
+fn store() -> TrustStore {
+    TrustStore::open(Memory::default())
 }
 
 #[test]
 fn a_pairing_and_a_proof_both_end_in_one_answer() {
     let _deadline = common::within(120);
     for method in Method::ALL {
-        let dir = Dir::new(method.name());
         let (server, joiner, known) = (
             Identity::generate(method).unwrap(),
             Identity::generate(method).unwrap(),
             Identity::generate(method).unwrap(),
         );
-        let (server_store, joiner_store) = (dir.store("server"), dir.store("joiner"));
+        let (server_store, joiner_store) = (store(), store());
         let desk = pairing::desk().unwrap();
         let pin = desk.show_pin().unwrap().pin;
         let proof = Proof::builder(server.clone())
@@ -145,12 +127,11 @@ fn attempt(
     desk: &PairingDesk,
     pin: &str,
 ) -> (Result<(), Error>, Result<(), Error>, usize) {
-    let dir = Dir::new(&format!("attempt-{method}-{:p}", desk));
     let (server, joiner) = (
         Identity::generate(method).unwrap(),
         Identity::generate(method).unwrap(),
     );
-    let (server_store, joiner_store) = (dir.store("server"), dir.store("joiner"));
+    let (server_store, joiner_store) = (store(), store());
     let proof = Proof::builder(server.clone()).build().unwrap();
     let host = PairingHost {
         identity: &server,
@@ -236,13 +217,12 @@ fn a_marker_is_neither_a_noise_message_nor_json() {
 #[test]
 fn a_listener_that_does_not_pair_sends_a_joiner_away_and_still_proves() {
     let _deadline = common::within(120);
-    let dir = Dir::new("none");
     let (server, joiner) = (
         Identity::generate(Method::Noise).unwrap(),
         Identity::generate(Method::Noise).unwrap(),
     );
     let proof = Proof::builder(server).build().unwrap();
-    let store = dir.store("joiner");
+    let store = store();
     let (near, far) = wires();
     let pin = Pin::parse(&CodeAlphabet::pin(), "123456").unwrap();
     let answered = thread::scope(|scope| {

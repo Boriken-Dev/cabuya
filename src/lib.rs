@@ -53,8 +53,10 @@ pub enum Error {
     Channel(coqui_transport::Failure),
     /// A peer failed its identity proof, or its proof could not be completed.
     Proof(String),
-    /// A key, identity file or trust store could not be used.
+    /// A key, or a record that should hold one, could not be used.
     Identity(String),
+    /// The storage an identity is kept in failed: its own error, unchanged.
+    Io(std::io::Error),
     /// The peer's first message shows it proves by another method than this endpoint, which never tries that one.
     #[cfg(feature = "sealed")]
     OtherMethod {
@@ -78,6 +80,7 @@ impl fmt::Display for Error {
             Self::Channel(failure) => write!(f, "the channel failed: {failure}"),
             Self::Proof(why) => write!(f, "the peer was not proven: {why}"),
             Self::Identity(why) => write!(f, "the identity could not be used: {why}"),
+            Self::Io(error) => write!(f, "the identity's storage failed: {error}"),
             #[cfg(feature = "sealed")]
             Self::OtherMethod { peer, ours } => write!(
                 f,
@@ -96,5 +99,11 @@ impl std::error::Error for Error {}
 impl From<coqui_transport::Failure> for Error {
     fn from(failure: coqui_transport::Failure) -> Self {
         Self::Channel(failure)
+    }
+}
+
+impl From<std::io::Error> for Error {
+    fn from(error: std::io::Error) -> Self {
+        Self::Io(error)
     }
 }

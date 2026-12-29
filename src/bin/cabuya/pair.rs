@@ -38,7 +38,7 @@ pub fn join(
         .ok_or("--join needs --name, the name this host is kept under")?;
     let pin = pin_of(args.pin.as_deref())?;
     let identity = home.identity(method)?;
-    let dialed = home.dialed()?;
+    let dialed = home.dialed();
     let certificate = args.certificate.as_deref();
     let at = wire::address(address)?;
     let channel = cabuya::address::open(&at, &wire::opening(home.dir(), certificate)?)

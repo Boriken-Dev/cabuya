@@ -4,17 +4,17 @@ Header-file-style reference for the `cabuya` crate: every public item with its s
 
 | Feature | Adds | Default |
 | --- | --- | --- |
-| `sealed` | `auth` and `pairing`; `coqui-peer`, `coqui-peer-noise` and `coqui-peer-webcrypto` (each with `pin`), `coqui-builder` | no |
+| `sealed` | `auth` and `pairing`; `coqui-peer`, `coqui-peer-noise` and `coqui-peer-webcrypto` (each with `pin`), `coqui-builder`, `zeroize` | no |
 | `forward` | `forward`; `socket2`, `coqui-net-acl` | no |
 | `places` | `places`; `coqui-builder` with its derive (`syn`, `quote`) | no |
 | `tcp` | `address` over TCP; `socket2` | no |
 | `pipe` | `address` over named pipes and Unix sockets; `coqui-transport-pipe` | no |
 | `websocket` | `address` over `ws` and `wss`; `coqui-transport-web`, `coqui-peer-tls`, `rustls`, `url` | no |
-| `webtransport` | `address` over WebTransport; those of `websocket`, with QUIC and a small Tokio runtime inside the carrier | no |
+| `webtransport` | `address` over WebTransport; those of `websocket` and `zeroize`, with QUIC and a small Tokio runtime inside the carrier | no |
 | `serial` | `address` over a serial line; `coqui-transport-serial` | no |
 | `stdio` | `address` over a started program's standard streams; `coqui-transport/process` | no |
 | `address`, `web` | nothing alone: what the carriers above share (`guamo`, `coqui-builder` with its derive) | no |
-| `cli` | the `cabuya` program (`sealed`, `forward`, `places`, every carrier, `clap`); no library item | no |
+| `cli` | the `cabuya` program (`sealed`, `forward`, `places`, every carrier, `clap`, and `coqui-peer`'s `folder`, which nothing else here turns on); no library item | no |
 | `pack` | messages packed with raw deflate: without it `pack_from` does nothing and it never says it unpacks; `miniz_oxide` | no |
 
 MSRV Rust 1.89. Version `0.0.0-alpha.0`, not published. A default build depends on `coqui-transport` (by revision, no default features; its `Channel` and `Failure` are what every link and stream is generic over) and `serde_json`. Nothing is re-exported at the root but `Error`; the public modules are `ask`, `mux`, `link` and `peers`, with `auth` and `pairing` under `sealed`, `forward` under `forward`, `places` under `places` and `address` under any carrier. No `unsafe` code.
@@ -288,15 +288,14 @@ pub fn Method::of_key(material: &KeyMaterial) -> Option<Method>
 pub enum Identity { WebCrypto(coqui_peer_webcrypto::Identity), Noise(coqui_peer_noise::Identity) }   // Clone, From both; Debug shows method and id; non_exhaustive
 pub fn Identity::generate(method: Method) -> Result<Identity, Error>
 pub fn Identity::from_secret(method: Method, secret: &[u8; 32]) -> Result<Identity, Error>   // Noise only: the secret is the X25519 private key, so one secret is one id; WebCrypto is Error::Identity; Rust only, the bindings have none; the secret must be random bytes, never a password
-pub fn Identity::read(path: &Path) -> Result<Option<Identity>, Error>      // the key's type is its method
-pub fn Identity::write_new(&self, path: &Path) -> Result<(), Error>       // never replaces; 0600 on Unix
-pub fn Identity::open_or_create(path: &Path, method: Method) -> Result<Identity, Error>   // a key of another method there is refused
+// S: Storage + ?Sized (coqui_peer::storage)
+pub fn Identity::read(storage: &S, name: &str) -> Result<Option<Identity>, Error>   // the key's type is its method; None: no record; never makes one
+pub fn Identity::create(&self, storage: &S, name: &str) -> Result<bool, Error>      // Access::OwnerOnly; false, changing nothing, when a record is there
+pub fn Identity::open_or_create(storage: &S, name: &str, method: Method) -> Result<Identity, Error>   // of concurrent callers one creates it, all get it; a key of another method there is refused, never replaced
 pub fn Identity::of_method(self, method: Method) -> Result<Identity, Error>
 pub const fn Identity::method(&self) -> Method
 pub fn Identity::peer_id(&self) -> PeerId
 pub fn Identity::key_material(&self) -> KeyMaterial
-pub fn read_identity(path: &Path) -> Result<Identity, Error>
-pub fn create_identity(path: &Path, method: Method) -> Result<PeerId, Error>
 
 pub enum Trust { Pinned(BTreeSet<PeerId>), Store(TrustStore), Asked(Arc<Asking>) }   // Clone; Trust::pinned(ids), Trust::asked(f); non_exhaustive
 pub type Asking = dyn Fn(&KeyMaterial, bool, Option<SocketAddr>) -> bool + Send + Sync;   // the proven key, whether this side answered, the connection's source; true admits
@@ -331,7 +330,15 @@ pub const fn Sealed::with_check_every(self, recheck: Duration) -> Sealed<'a, C> 
 
 An endpoint proves by one method, chosen when it is built: nothing on the wire names it and nothing negotiates it. A peer of the other method fails the handshake; the responder's `Error::OtherMethod` names both methods, from the shape of the first message (WebCrypto's is JSON, Noise's 32 bytes), and the side that connected sees only the connection end, as `Error::Channel`. A peer id is the hash of a key of one type, so only its own method proves it: store the method with the id, and never fall back on a failure.
 
-`create_identity` never replaces a file. `prove` answers and `prove_out` connects, within `limit`, refusing a message over 3072 bytes, and set the channel's limit to `session_message` (the established session's message limit, not the proof's own 3072-byte bound) before the proof's last message goes out: size it with `Method::record_length`. It counts records, so under a mux it is at least `method.record_length(limits.largest_frame())` (`Proof::method`); 64 KiB is too small for the default `max_frame`. `Sealed::set_max_message(n)` sets the channel's to its method's `record_length(n)`, and `Sealed::capabilities` answers the channel's limits as the longest messages whose records fit them. `Sealed::send` answers `Failure::Protocol`, before sealing, for a message whose `record_length` is over what the channel beneath reports, so the link goes on. `Sealed` passes `wake`, `unwake` and `can_wake` to the channel beneath (a mux over it then waits without limit and closes at once), and asks its check while a `receive` waits, whatever its timeout. A record kept while the reader sleeps wakes the channel beneath so that the reader delivers it, which no caller of `receive` sees; so wake the `Sealed`, not the channel under it, to end a `receive`. Its `send_timeout` waits up to its timeout for room for a record kept from before (`Failure::Timeout`: this message not taken); a message once sealed is kept, as with `send`. Under Noise that is the worst case at any key limit the sender runs: 19 bytes per part of 65,518 bytes, and 19 more per part for a change of key in front of it (9,766 at 16 MiB), since a receiver cannot know the sender's limit.
+Where an identity and a `TrustStore` are kept is the application's choice: records of its own `coqui_peer::storage::Storage` (a table, a key store), of `Memory`, or files with `Folder`, from coqui-peer's feature `folder`, which the library does not turn on. An identity's record is its PKCS#8 PEM text. A storage's own error arrives unchanged, kind and text, in `Error::Io`; a record that is a key of neither method is `Error::Identity`, never quoted.
+
+```rust
+let identity = Identity::open_or_create(&storage, "identity", Method::DEFAULT)?;   // the application's Storage
+let (folder, name) = Folder::of_file(path)?;                                       // a key file a user names
+let identity = Identity::read(&folder, &name)?;                                    // `folder.owner_only()` refuses one others have any access to
+```
+
+`prove` answers and `prove_out` connects, within `limit`, refusing a message over 3072 bytes, and set the channel's limit to `session_message` (the established session's message limit, not the proof's own 3072-byte bound) before the proof's last message goes out: size it with `Method::record_length`. It counts records, so under a mux it is at least `method.record_length(limits.largest_frame())` (`Proof::method`); 64 KiB is too small for the default `max_frame`. `Sealed::set_max_message(n)` sets the channel's to its method's `record_length(n)`, and `Sealed::capabilities` answers the channel's limits as the longest messages whose records fit them. `Sealed::send` answers `Failure::Protocol`, before sealing, for a message whose `record_length` is over what the channel beneath reports, so the link goes on. `Sealed` passes `wake`, `unwake` and `can_wake` to the channel beneath (a mux over it then waits without limit and closes at once), and asks its check while a `receive` waits, whatever its timeout. A record kept while the reader sleeps wakes the channel beneath so that the reader delivers it, which no caller of `receive` sees; so wake the `Sealed`, not the channel under it, to end a `receive`. Its `send_timeout` waits up to its timeout for room for a record kept from before (`Failure::Timeout`: this message not taken); a message once sealed is kept, as with `send`. Under Noise that is the worst case at any key limit the sender runs: 19 bytes per part of 65,518 bytes, and 19 more per part for a change of key in front of it (9,766 at 16 MiB), since a receiver cannot know the sender's limit.
 
 ## `cabuya::pairing` (feature `sealed`)
 
@@ -422,7 +429,7 @@ pub fn connect(address: &Address, opening: &Opening, proof: &Proof, proving: &Pr
 // with `tcp`, `pipe`, `websocket` or `webtransport`
 #[non_exhaustive] pub struct Listening { pub carriers: Carriers, pub limits: ChannelLimits, pub sockets: Option<PathBuf>, pub socket_mode: Option<u32>, pub remote_clients: bool, pub origins: Origins, pub certificate: Option<(PathBuf, PathBuf)>, pub made: MadeSettings /* webtransport */, pub mtu: Mtu /* webtransport */, pub told: Told }   // Clone, Default
 #[non_exhaustive] pub enum Origins { None /* default */, These(Vec<String>), Any }
-#[non_exhaustive] pub struct MadeSettings { pub keep: Option<PathBuf>, pub valid_for: Duration /* 13 days */, pub backdate: Duration /* 1 h */ }
+#[non_exhaustive] pub struct MadeSettings { pub keep: Option<(Arc<dyn Storage>, String)> /* coqui_peer::storage; the record's name */, pub valid_for: Duration /* 13 days */, pub backdate: Duration /* 1 h */ }   // Clone, Debug (shows no key), Default
 pub fn Listener::bind(address: &Address, listening: &Listening) -> Result<Listener, ListenError>; pub const fn Listener::address(&self) -> &Address; pub fn Listener::certificate_hash(&self) -> Option<String>
 pub fn Listener::accept(&self, wait: Duration) -> io::Result<Option<Arrival>>   // before the carrier's handshake; Err ends the listener
 pub const fn Arrival::source(&self) -> Option<SocketAddr>; pub const fn Arrival::program(&self) -> Option<&OsIdentity> /* pipe */; pub fn Arrival::open(self) -> Result<Box<dyn Channel>, Failure>   // Cancelled once its Ender ended it
@@ -443,14 +450,14 @@ pub fn Arrival::ender(&self) -> Ender; pub fn Ender::end(&self)   // Ender: Clon
 - `pipe://NAME` on Unix is looked up in `sockets`, which the caller gives: nothing is read from the environment. Without it a name is `Settings`.
 - Streams of bytes (TCP, pipe, `stdio`) carry each message after its length, `u32` big-endian; a serial line uses COBS with a check of each frame.
 - A page of a browser is let in only from an origin that `origins` lists. A program sends none and is not asked.
-- `webtransport` without `certificate` makes its own and callers pin its hash. Give `made.keep` a file, or the hash changes at every start; it changes anyway at half the certificate's life, and `Told` hears the new one.
+- `webtransport` without `certificate` makes its own and callers pin its hash. Give `made.keep` a storage and a record's name (`Some((Arc::new(storage), "certificate.pem".to_owned()))`; for a file, the two that `Folder::of_file(path)?` gives, with coqui-peer's `folder`), or the hash changes at every start; it changes anyway when `valid_for / 2` is left of the certificate by its own dates, and `Told` hears the new one. A record that is no certificate is written over. A storage that fails is `ListenError::Settings` from `bind`, and `CertificateNotMade` when renewing, where the old certificate goes on.
 - `accept` returns before a TLS or WebSocket handshake: call `Arrival::open` on the connection's own thread. One connection that fails, and running out of descriptors, go to `Told` and the listener goes on. Over a WebSocket and WebTransport a listener that failed cannot be told from one bad connection: `accept` answers no error, and `NotTaken` comes again and again.
 - A silent caller holds a thread and a socket until the handshake's limit. Give `Lobby::enter` the `end` of its `Ender`: `let ender = arrival.ender(); lobby.enter(source, move || ender.end())`.
 - A `ws`, `wss` or `webtransport` listener serves every path, so an address to listen on has neither a path nor a query (`ListenError::Settings`).
 
 ## The `cabuya` program (feature `cli`)
 
-`cargo install --git https://github.com/Boriken-Dev/cabuya --features cli`; the binary adds no library item. Global options: `--home DIR` (else `CABUYA_HOME`, else `%APPDATA%\cabuya` on Windows, `$XDG_CONFIG_HOME/cabuya` or `~/.config/cabuya`), `--method noise|webcrypto` (only for an identity that does not exist yet), `--grants FILE` (for `serve`, `pair`, `grant` and `revoke`; default `grants.json` in the folder). The folder holds `identity`, `served/` and `dialed/` (coqui-peer trust stores), `grants.json` (`FilePeers`) and `hosts.json`.
+`cargo install --git https://github.com/Boriken-Dev/cabuya --features cli`; the binary adds no library item. Global options: `--home DIR` (else `CABUYA_HOME`, else `%APPDATA%\cabuya` on Windows, `$XDG_CONFIG_HOME/cabuya` or `~/.config/cabuya`), `--method noise|webcrypto` (only for an identity that does not exist yet), `--grants FILE` (for `serve`, `pair`, `grant` and `revoke`; default `grants.json` in the folder). The folder holds `identity`, `served/` and `dialed/` (coqui-peer trust stores, each a `Folder` at its `peers/`), `grants.json` (`FilePeers`) and `hosts.json`.
 
 ```text
 cabuya id                                           # prints "<peer id> <method>"; creates the identity
@@ -470,11 +477,11 @@ Gotchas: a link is proved with the pinned key of the named host (`dialed/`), so 
 
 ## Errors
 
-`cabuya::Error` (`#[non_exhaustive]`): `Channel(Failure)`, `Proof(String)`, `Identity(String)`, `FrameOverLimit { frame: usize, limit: usize }` (see `Mux::frame_over_limit`) and, with `sealed`, `OtherMethod { peer: Method, ours: Method }` (a responder seeing the other method's first message: report it as a method mismatch, never as a key to accept). A message never quotes a key file.
+`cabuya::Error` (`#[non_exhaustive]`): `Channel(Failure)`, `Proof(String)`, `Identity(String)`, `Io(std::io::Error)` (the storage of an identity failed: its own error, unchanged), `FrameOverLimit { frame: usize, limit: usize }` (see `Mux::frame_over_limit`) and, with `sealed`, `OtherMethod { peer: Method, ours: Method }` (a responder seeing the other method's first message: report it as a method mismatch, never as a key to accept). A message never quotes a key's record.
 
 ## Gotchas
 
 - A frame adds 5 bytes, so the link's own limit has to be at least `max_frame + 5` (`Limits::largest_frame()`), and a sealed session's at least the record of it. `Mux` blocks a thread: on Tokio, run it on `spawn_blocking`.
 - A browser takes a self-signed certificate only for WebTransport with `serverCertificateHashes`.
-- A key file's permissions are set only on Unix; elsewhere it takes its directory's. Nothing checks them on reading.
+- In a `Folder` a key file's permissions are set only on Unix; elsewhere it takes its directory's. Only `Folder::owner_only` checks them on reading, and the `cabuya` program does not ask for it.
 - A link of `cabuya` and one of `agentic-peer` talk to each other: the protocol names (`link/1`, `tcp/1`) and the bytes of every frame both have are the same. Only `cabuya` packs messages: an `agentic-peer` ignores what `cabuya` says it unpacks and is sent plain ones.

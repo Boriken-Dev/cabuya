@@ -217,7 +217,7 @@ pub fn serve(
     on_pairing: &[String],
 ) -> Result<u8, String> {
     let identity = home.identity(method)?;
-    let served = home.served()?;
+    let served = home.served();
     let grants = home.grants(grants_file);
     let desk = pairing::desk().map_err(|error| error.to_string())?;
     let proof = Proof::builder(identity.clone())
@@ -301,7 +301,7 @@ pub fn pair(
     on_pairing: &[String],
 ) -> Result<u8, String> {
     let identity = home.identity(method)?;
-    let served = home.served()?;
+    let served = home.served();
     let grants = home.grants(grants_file);
     let desk = pairing::desk().map_err(|error| error.to_string())?;
     // This listener only pairs: a peer that proves itself is turned away, since the proof trusts nobody.

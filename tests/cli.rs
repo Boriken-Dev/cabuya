@@ -8,14 +8,16 @@ use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Output, Stdio};
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::thread;
 use std::time::Duration;
 
-use cabuya::address::{Address, Opening, open};
-use cabuya::auth::{Proof, Sealed, Trust, prove_out, read_identity};
+use cabuya::address::{Address, Listener, Listening, Opening, open};
+use cabuya::auth::{Identity, Proof, Sealed, Trust, prove_out};
 use cabuya::forward;
 use cabuya::mux::{Limits, Mux, Side};
+use coqui_peer::storage::Folder;
 use coqui_transport::Channel as _;
 
 const PROGRAM: &str = env!("CARGO_BIN_EXE_cabuya");
@@ -395,7 +397,9 @@ fn serve_takes_a_message_longer_than_one_mux_frame() {
     let target = format!("127.0.0.1:{port}");
     let pair = paired("long", &[&format!("tcp/1:{target}")]);
 
-    let identity = read_identity(&pair.client_home.path().join("identity")).unwrap();
+    let identity = Identity::read(&Folder::at(pair.client_home.path()), "identity")
+        .unwrap()
+        .unwrap();
     let host = cabuya(pair.remote_home.path(), &["id"]);
     let host = String::from_utf8(host.stdout).unwrap();
     let host = host.split_whitespace().next().unwrap().parse().unwrap();
@@ -553,4 +557,235 @@ fn crowded(test: &str, listen: &str) {
         String::from_utf8_lossy(&done.stderr)
     );
     assert_eq!(done.stdout, b"in all the same");
+}
+
+/// A peer as its files name it: throwaway keys the program wrote when it kept them by path.
+struct OldPeer {
+    /// The SHA-256 of the public key, in hex.
+    id: &'static str,
+    /// The base64 of its files, without their armor, so that no source file holds a key block.
+    private: &'static str,
+    public: &'static str,
+}
+
+struct OldPair {
+    method: &'static str,
+    remote: OldPeer,
+    client: OldPeer,
+}
+
+const OLD_PAIRS: [OldPair; 2] = [
+    OldPair {
+        method: "noise",
+        remote: OldPeer {
+            id: "a42bb155e2daa926cefa97d1b65d3480a7926f3312fa5ec6bc10c142a1c3fcfc",
+            private: "MC4CAQAwBQYDK2VuBCIEID2fIp0ER3XaVHhmhWaFFsVcqLxupAHiKtfyCJ//+KCp",
+            public: "MCowBQYDK2VuAyEAyjm9uyhoYeIMIRIQE+I5lAmRoz0G6lTckbltPLvhpkI=",
+        },
+        client: OldPeer {
+            id: "49ac557eb92c8fd91c63124d597e984edb1372e7767906e21092bed688760775",
+            private: "MC4CAQAwBQYDK2VuBCIEIDu9XqkDsRlxANc+kZEkufpjHonzoq+SfzL2UfYqKYlB",
+            public: "MCowBQYDK2VuAyEAN48pfBTsF0umGmZEyKf4zhCRnFI04EEl/4e4R9V1Ah8=",
+        },
+    },
+    OldPair {
+        method: "webcrypto",
+        remote: OldPeer {
+            id: "7a093e6215750592bee20d9496ce4b4a968278dd9c4b7da3fa2fe5af9f951527",
+            private: "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgFXe59Qbo0cfUe0U4\nSPrlosWONxd/lQruZV4ArXPAx1ahRANCAATAPsLbTyi72lIiaTRG0RMA7aT/r8Q7\nmP/6XZ+FZb4CSBb4YLWftULvCu5RMrxxEtSAhgo86DUW/jtOH955ELkP",
+            public: "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEwD7C208ou9pSImk0RtETAO2k/6/E\nO5j/+l2fhWW+AkgW+GC1n7VC7wruUTK8cRLUgIYKPOg1Fv47Th/eeRC5Dw==",
+        },
+        client: OldPeer {
+            id: "2a9574896835c1091ec139fdd7ebb69a5f2f2c587ad270f656e3a16aa3b6f301",
+            private: "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgcE2mdYu5aAp67JVY\n6IZnoD9OGgidrd4TiSaWyKCRCaGhRANCAATttO0h2IJyPFOOHaPRbAuCnAu58Z+L\ngRfhcsxIecip94a/sUbkPHrz8rkTNdPVN4YA5E8RKqzOrm6y9aXKbHLT",
+            public: "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE7bTtIdiCcjxTjh2j0WwLgpwLufGf\ni4EX4XLMSHnIqfeGv7FG5Dx68/K5EzXT1TeGAORPESqszq5usvWlymxy0w==",
+        },
+    },
+];
+
+fn armored(label: &str, body: &str) -> String {
+    format!("-----BEGIN {label}-----\n{body}\n-----END {label}-----\n")
+}
+
+/// Writes `peer`'s identity, and the key of `other` in the trust store `store`, as the files they were.
+fn write_old_home(home: &Path, method: &str, peer: &OldPeer, store: &str, other: &OldPeer) {
+    std::fs::write(home.join("identity"), armored("PRIVATE KEY", peer.private)).unwrap();
+    let peers = home.join(store).join("peers");
+    std::fs::create_dir_all(peers.join("waiting")).unwrap();
+    std::fs::create_dir_all(peers.join("accepted")).unwrap();
+    std::fs::write(
+        peers.join("accepted").join(format!("{}.pem", other.id)),
+        format!("Method: {method}\n{}", armored("PUBLIC KEY", other.public)),
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_home_written_before_the_keys_were_in_a_storage_keeps_working() {
+    let _deadline = common::within(120);
+    let target = format!("127.0.0.1:{}", echo_server());
+    for OldPair {
+        method,
+        remote,
+        client,
+    } in &OLD_PAIRS
+    {
+        let remote_home = Dir::new("old", &format!("{method}-remote"));
+        let client_home = Dir::new("old", &format!("{method}-client"));
+        write_old_home(remote_home.path(), method, remote, "served", client);
+        write_old_home(client_home.path(), method, client, "dialed", remote);
+        for (home, peer) in [(&remote_home, remote), (&client_home, client)] {
+            let id = cabuya(home.path(), &["id"]);
+            assert_eq!(
+                String::from_utf8_lossy(&id.stdout).trim_end(),
+                format!("sha256:{} {method}", peer.id)
+            );
+        }
+        let client_id = format!("sha256:{}", client.id);
+        std::fs::write(
+            remote_home.path().join("grants.json"),
+            format!(
+                r#"{{"peers":{{"{client_id}":{{"claims":{{}},"grants":["tcp/1","tcp/1:{target}"]}}}}}}"#
+            ),
+        )
+        .unwrap();
+
+        let remote_run = Running::start(remote_home.path(), &["serve", "--listen", "127.0.0.1:0"]);
+        std::fs::write(
+            client_home.path().join("hosts.json"),
+            format!(
+                r#"{{"hosts":{{"box":{{"address":"{}","peer":"sha256:{}"}}}}}}"#,
+                remote_run.line("listening"),
+                remote.id
+            ),
+        )
+        .unwrap();
+        let output = connect_with(client_home.path(), &["box", &target], b"as before");
+        assert_eq!(
+            output.stdout,
+            b"as before",
+            "{method}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        // The key the client is known by is the file that was there, and taking it away shuts the client out.
+        let served = remote_home
+            .path()
+            .join("served/peers/accepted")
+            .join(format!("{}.pem", client.id));
+        assert!(served.exists());
+        assert!(
+            cabuya(remote_home.path(), &["revoke", &client_id])
+                .status
+                .success()
+        );
+        assert!(!served.exists());
+        let again = connect_with(client_home.path(), &["box", &target], b"x");
+        assert!(!again.status.success(), "{method}");
+
+        for (home, peer) in [(&remote_home, remote), (&client_home, client)] {
+            assert_eq!(
+                std::fs::read_to_string(home.path().join("identity")).unwrap(),
+                armored("PRIVATE KEY", peer.private)
+            );
+        }
+    }
+}
+
+#[test]
+fn the_program_keeps_its_keys_in_the_files_it_always_has() {
+    let _deadline = common::within(120);
+    let pair = paired("files", &[]);
+    let host = cabuya(pair.remote_home.path(), &["id"]);
+    let host = String::from_utf8(host.stdout).unwrap();
+    let file = |id: &str| format!("{}.pem", id.strip_prefix("sha256:").unwrap());
+    let served = pair.remote_home.path().join("served/peers/accepted");
+    assert!(served.join(file(&pair.client_id)).is_file());
+    let dialed = pair.client_home.path().join("dialed/peers/accepted");
+    assert!(
+        dialed
+            .join(file(host.split_whitespace().next().unwrap()))
+            .is_file()
+    );
+    let identity = pair.client_home.path().join("identity");
+    assert!(identity.is_file());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(&identity).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+}
+
+#[test]
+fn an_identity_of_another_method_is_refused_and_stays() {
+    let _deadline = common::within(120);
+    let home = Dir::new("method", "home");
+    assert!(
+        cabuya(home.path(), &["id", "--method", "webcrypto"])
+            .status
+            .success()
+    );
+    let before = std::fs::read(home.path().join("identity")).unwrap();
+    let refused = cabuya(home.path(), &["id", "--method", "noise"]);
+    assert_eq!(refused.status.code(), Some(2));
+    let why = String::from_utf8_lossy(&refused.stderr);
+    assert!(why.contains("proves by webcrypto, not noise"), "{why}");
+    assert_eq!(std::fs::read(home.path().join("identity")).unwrap(), before);
+}
+
+#[test]
+fn a_home_that_cannot_be_written_says_why() {
+    let _deadline = common::within(120);
+    let dir = Dir::new("unwritable", "parent");
+    // A file where the folder should be.
+    let home = dir.path().join("home");
+    std::fs::write(&home, b"").unwrap();
+    let refused = cabuya(&home, &["id"]);
+    assert_eq!(refused.status.code(), Some(2));
+    let why = String::from_utf8_lossy(&refused.stderr);
+    assert!(why.contains(&*home.to_string_lossy()), "{why}");
+    // The system's own words, which differ by platform.
+    assert!(why.contains("(os error "), "{why} gives no system error");
+}
+
+/// A listener's certificate as a file held it when it was written by path, and its key: a throwaway pair valid until 4096.
+const OLD_CERTIFICATE: &str = "\
+MIIBfTCCASKgAwIBAgIUJa3v99Jg3pWhrSb64P8400KqnzswCgYIKoZIzj0EAwIw\n\
+FTETMBEGA1UEAwwKY29xdWktcGVlcjAgFw03NTAxMDEwMDAwMDBaGA80MDk2MDEw\n\
+MTAwMDAwMFowFTETMBEGA1UEAwwKY29xdWktcGVlcjBZMBMGByqGSM49AgEGCCqG\n\
+SM49AwEHA0IABNXjyytvFc4EQEwQvhXGgcbJ/bbDJXmaFipa0OExvgmWDUs6WMa3\n\
+88p0SVPOTslVZ/3dgjIEuCJvlMDsY+q7gw+jTjBMMB0GA1UdEQQWMBSCEmNvcXVp\n\
+LXBlZXIuaW52YWxpZDAdBgNVHQ4EFgQUmSpnzc/7cF6bdaLJxyqWlcKfv0AwDAYD\n\
+VR0TAQH/BAIwADAKBggqhkjOPQQDAgNJADBGAiEA5fzBbg9KwaUgx3E/lVs5DDx3\n\
+SM3PF29J6NUFI3hqXQQCIQCC7Xk0AMIMEXcLCovm2cDGy9os4DoA8P8jrsFnKo7w\n\
+DQ==";
+const OLD_CERTIFICATE_KEY: &str = "\
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgBkf285fHaGo0BqIK\n\
+oGxCKzpHpNQAMwMQKQnnxlQQA8+hRANCAATV48srbxXOBEBMEL4VxoHGyf22wyV5\n\
+mhYqWtDhMb4Jlg1LOljGt/PKdElTzk7JVWf93YIyBLgib5TA7GPqu4MP";
+const OLD_CERTIFICATE_HASH: &str =
+    "sha256:c276f67db2a634f039a684723cedbb0424d27385b0e1d01f42e20c3c31042d88";
+
+#[test]
+fn a_certificate_file_written_before_storages_keeps_its_hash() {
+    let _deadline = common::within(120);
+    let home = Dir::new("oldcertificate", "home");
+    let file = home.path().join("made.pem");
+    let written =
+        armored("CERTIFICATE", OLD_CERTIFICATE) + &armored("PRIVATE KEY", OLD_CERTIFICATE_KEY);
+    std::fs::write(&file, &written).unwrap();
+
+    let (folder, name) = Folder::of_file(&file).unwrap();
+    let mut listening = Listening::default();
+    listening.made.keep = Some((Arc::new(folder), name));
+    let address = Address::parse("webtransport://127.0.0.1:0").unwrap();
+    for _ in 0..2 {
+        let listener = Listener::bind(&address, &listening).unwrap();
+        assert_eq!(
+            listener.certificate_hash().as_deref(),
+            Some(OLD_CERTIFICATE_HASH)
+        );
+    }
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), written);
 }

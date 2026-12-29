@@ -4,8 +4,10 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+use cabuya::Error;
 use cabuya::auth::{Identity, Method};
 use cabuya::peers::FilePeers;
+use coqui_peer::storage::Folder;
 use coqui_peer::{PeerId, TrustStore};
 use serde_json::{Value, json};
 
@@ -13,6 +15,9 @@ use serde_json::{Value, json};
 pub struct Home {
     dir: PathBuf,
 }
+
+/// The identity's record, a file of this name in the folder.
+const IDENTITY: &str = "identity";
 
 /// A host this user paired with: the peer to prove and where its `serve` listens.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,33 +46,34 @@ impl Home {
     /// The identity, created with `method` (or the default one) when there is none. A key of another method than the one named is
     /// refused.
     pub fn identity(&self, method: Option<Method>) -> Result<Identity, String> {
-        std::fs::create_dir_all(&self.dir)
-            .map_err(|error| format!("cannot create {}: {error}", self.dir.display()))?;
-        let path = self.dir.join("identity");
+        let folder = Folder::at(&self.dir);
         match method {
-            Some(method) => Identity::open_or_create(&path, method),
-            None => match Identity::read(&path) {
+            Some(method) => Identity::open_or_create(&folder, IDENTITY, method),
+            None => match Identity::read(&folder, IDENTITY) {
                 Ok(Some(identity)) => Ok(identity),
-                Ok(None) => Identity::open_or_create(&path, Method::DEFAULT),
+                Ok(None) => Identity::open_or_create(&folder, IDENTITY, Method::DEFAULT),
                 Err(error) => Err(error),
             },
         }
-        .map_err(|error| error.to_string())
+        .map_err(|error| match error {
+            Error::Io(error) => format!("the identity in {}: {error}", self.dir.display()),
+            error => error.to_string(),
+        })
     }
 
     /// The keys of the peers allowed to prove themselves to `serve`, filled by `pair`.
-    pub fn served(&self) -> Result<TrustStore, String> {
+    pub fn served(&self) -> TrustStore {
         self.store("served")
     }
 
     /// The keys of the hosts this user dials, filled by `pair --join`.
-    pub fn dialed(&self) -> Result<TrustStore, String> {
+    pub fn dialed(&self) -> TrustStore {
         self.store("dialed")
     }
 
-    fn store(&self, name: &str) -> Result<TrustStore, String> {
-        TrustStore::open(&self.dir.join(name))
-            .map_err(|error| format!("the {name} keys could not be opened: {error}"))
+    /// The trust store `name`: the folders `accepted/` and `waiting/` under its `peers/`.
+    fn store(&self, name: &str) -> TrustStore {
+        TrustStore::open(Folder::at(self.dir.join(name).join("peers")))
     }
 
     /// What each peer may open, in the file `serve` rechecks every second.
