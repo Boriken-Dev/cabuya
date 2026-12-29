@@ -7,7 +7,7 @@ mod common;
 use std::sync::Mutex;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use cabuya::ask::{self, Answerer, ask};
 use cabuya::mux::{CloseReason, Frame, Limits, LinkState, Mux, Side, StreamEnd};
@@ -21,6 +21,8 @@ struct Wire {
     out: Sender<Vec<u8>>,
     incoming: Mutex<Receiver<Vec<u8>>>,
     sent: Mutex<Vec<Frame>>,
+    /// The bytes a second this end sends at, and when what it has sent will have left. `None` sends at once.
+    pace: Option<(f64, Mutex<Instant>)>,
 }
 
 impl Wire {
@@ -31,6 +33,7 @@ impl Wire {
             out,
             incoming: Mutex::new(incoming),
             sent: Mutex::new(Vec::new()),
+            pace: None,
         };
         (wire(a_out, a_in), wire(b_out, b_in))
     }
@@ -81,6 +84,13 @@ impl Channel for Wire {
             .lock()
             .unwrap()
             .push(Frame::decode(message).unwrap());
+        if let Some((rate, free)) = &self.pace {
+            // Against a schedule, so that a late wake is not added to the next frame.
+            let mut free = free.lock().unwrap();
+            let length = u32::try_from(message.len()).unwrap();
+            *free = (*free).max(Instant::now()) + Duration::from_secs_f64(f64::from(length) / rate);
+            thread::sleep(free.saturating_duration_since(Instant::now()));
+        }
         self.out
             .send(message.to_vec())
             .map_err(|_| Failure::PathLost)
@@ -474,9 +484,9 @@ fn a_packed_message_to_a_side_that_said_nothing_ends_the_link() {
         body: packed_body(b"hello"),
     };
     let ends = |mux: &Mux<'_, Wire>| {
-        let until = std::time::Instant::now() + Duration::from_secs(5);
+        let until = Instant::now() + Duration::from_secs(5);
         while mux.link_state() == LinkState::Up {
-            assert!(std::time::Instant::now() < until, "the link stayed up");
+            assert!(Instant::now() < until, "the link stayed up");
             thread::sleep(Duration::from_millis(5));
         }
         assert!(matches!(
@@ -552,5 +562,104 @@ fn a_call_packs_its_question_and_its_parts_and_bounds_them_unpacked() {
             .collect();
         assert!(packed.len() >= 2, "{packed:?}");
         assert!(packed.iter().all(|&length| length < message.len() / 3));
+    }
+}
+
+/// About 1.15 MB of made-up entries, as a long listing is.
+fn entries() -> Vec<u8> {
+    const GIVEN: [&str; 8] = [
+        "Ana", "Luis", "Marta", "Pedro", "Sofia", "Diego", "Elena", "Jorge",
+    ];
+    const FAMILY: [&str; 8] = [
+        "Rivera", "Soto", "Vega", "Ortiz", "Cruz", "Nieves", "Colon", "Marrero",
+    ];
+    const STREET: [&str; 6] = [
+        "Calle Luna",
+        "Calle Sol",
+        "Avenida Central",
+        "Camino Real",
+        "Calle del Mar",
+        "Paseo Verde",
+    ];
+    const TOWN: [&str; 6] = ["Ponce", "Caguas", "Arecibo", "Humacao", "Utuado", "Fajardo"];
+    let mut word = 0x2545_f491_u32;
+    let mut pick = move |bound: u32| {
+        word ^= word << 13;
+        word ^= word >> 17;
+        word ^= word << 5;
+        word % bound
+    };
+    let mut list = String::new();
+    for id in 0.. {
+        if list.len() >= 1_150_000 {
+            break;
+        }
+        let name = format!("{} {}", GIVEN[pick(8) as usize], FAMILY[pick(8) as usize]);
+        let address = format!(
+            "{} {}, {}",
+            pick(9999),
+            STREET[pick(6) as usize],
+            TOWN[pick(6) as usize]
+        );
+        list.push_str(&format!(
+            "{{\"id\":{id},\"name\":\"{name}\",\"address\":\"{address}\",\"phone\":\"+1-787-555-{:04}\",\"balance\":{}.{:02},\"active\":{}}},\n",
+            pick(10_000),
+            pick(100_000),
+            pick(100),
+            pick(2) == 0,
+        ));
+    }
+    list.into_bytes()
+}
+
+/// Sends `message` once over a link at `rate` bytes a second: the bytes its frames put on the link, and the time from the
+/// send to the message being read.
+fn carry(message: &[u8], least: Option<usize>, rate: Option<f64>) -> (usize, Duration) {
+    let mut wires = Wire::pair();
+    wires.0.pace = rate.map(|rate| (rate, Mutex::new(Instant::now())));
+    let (started, start) = channel();
+    let start = Mutex::new(start);
+    let mut took = Duration::ZERO;
+    both(
+        &wires,
+        Limits::default(),
+        Limits::default(),
+        |mux| {
+            let stream = greet(mux, Side::Dialed);
+            stream.pack_from(least);
+            started.send(Instant::now()).unwrap();
+            stream.send(message).unwrap();
+            assert_eq!(stream.receive(WAIT), Ok(None));
+        },
+        |mux| {
+            let stream = greet(mux, Side::Answered);
+            let from = start.lock().unwrap().recv().unwrap();
+            assert_eq!(stream.receive(WAIT).unwrap().unwrap(), message);
+            took = from.elapsed();
+        },
+    );
+    let (frames, bytes) = wires.0.carried();
+    // The greeting is not part of it, and each frame has five bytes ahead of its body.
+    (bytes - 5 + 5 * (frames.len() - 1), took)
+}
+
+/// Not a check: prints the bytes and the time of one long list, plain and packed. Run it with
+/// `cargo test --release --features pack --test packed -- --ignored --nocapture`.
+#[test]
+#[ignore = "a measurement, not a check"]
+fn what_packing_a_long_list_saves() {
+    let list = entries();
+    println!("a list of {} bytes", list.len());
+    for (link, rate) in [
+        ("in memory", None),
+        ("held to 10 Mbit/s", Some(1_250_000.0)),
+    ] {
+        for (form, least) in [("plain", None), ("packed", Some(1024))] {
+            let mut runs: Vec<(usize, Duration)> =
+                (0..5).map(|_| carry(&list, least, rate)).collect();
+            runs.sort_by_key(|run| run.1);
+            let (bytes, took) = runs[2];
+            println!("{link}, {form}: {bytes} bytes, median of 5 {took:?}");
+        }
     }
 }
