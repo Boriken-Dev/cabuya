@@ -54,7 +54,7 @@ coqui-peer-webcrypto = { git = "https://github.com/Boriken-Dev/coqui-peer-webcry
 # The Noise method, with `pin` for PIN pairing inside its session.
 coqui-peer-noise = { git = "https://github.com/Boriken-Dev/coqui-peer-noise", rev = "3e05ae31f862927c4ac00e2814f3496565c42dee", features = ["pin"], optional = true }
 # Reads an address and says which part of it may be a secret.
-guamo = { git = "https://github.com/Boriken-Dev/guamo", rev = "d5a0e3377beaf42619d775ab3bf2adc1e77eb43b", optional = true }
+guamo = { git = "https://github.com/Boriken-Dev/guamo", rev = "e423ff1dea6eb214ed6719e98c235f6dbc8ac3c0", optional = true }
 coqui-transport-pipe = { git = "https://github.com/Boriken-Dev/coqui-transport-pipe", rev = "5af91468979711d0e850dea9eac8ae710a7e5731", features = ["channel"], optional = true }
 coqui-transport-serial = { git = "https://github.com/Boriken-Dev/coqui-transport-serial", rev = "b5e8011628857576e1cc3f602e157c25d874fa30", optional = true }
 coqui-transport-web = { git = "https://github.com/Boriken-Dev/coqui-transport-web", rev = "796ef0bba925861dd892b2920183240efb863c48", optional = true }
