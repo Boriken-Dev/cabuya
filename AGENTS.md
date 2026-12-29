@@ -482,6 +482,7 @@ Gotchas: a link is proved with the pinned key of the named host (`dialed/`), so 
 
 ## Gotchas
 
+- A consumer's debug or test build encrypts many times slower than a release one: with `sealed`, its own workspace sets `opt-level = 3` for the cipher crates. The README's Installation has the lines to copy.
 - A frame adds 5 bytes, so the link's own limit has to be at least `max_frame + 5` (`Limits::largest_frame()`), and a sealed session's at least the record of it. `Mux` blocks a thread: on Tokio, run it on `spawn_blocking`.
 - A browser takes a self-signed certificate only for WebTransport with `serverCertificateHashes`.
 - In a `Folder` a key file's permissions are set only on Unix; elsewhere it takes its directory's. Only `Folder::owner_only` checks them on reading, and the `cabuya` program does not ask for it.

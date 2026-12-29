@@ -44,6 +44,30 @@ cargo add cabuya --git https://github.com/Boriken-Dev/cabuya
 Without a feature the crate needs only `coqui-transport` and `serde_json`: a streams-only user carries no cryptography. A carrier brings
 what it needs and no more: TLS and QUIC come with `websocket` and `webtransport` alone.
 
+A debug or test build encrypts many times slower than a release one, enough for a busy link to run into its time limits. Cargo reads
+profiles from your own workspace alone, so a project that uses `sealed` puts this in its `Cargo.toml`:
+
+```toml
+[profile.dev.package.coqui-peer-noise]
+opt-level = 3
+[profile.dev.package.aes]
+opt-level = 3
+[profile.dev.package.aes-gcm]
+opt-level = 3
+[profile.dev.package.cipher]
+opt-level = 3
+[profile.dev.package.ctr]
+opt-level = 3
+[profile.dev.package.ghash]
+opt-level = 3
+[profile.dev.package.hybrid-array]
+opt-level = 3
+[profile.dev.package.polyval]
+opt-level = 3
+[profile.dev.package.universal-hash]
+opt-level = 3
+```
+
 ## Quick start
 
 Two ends of a channel, one stream opened and echoed:
