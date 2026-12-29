@@ -24,6 +24,22 @@ forward = ["dep:socket2", "dep:coqui-net-acl"]
 pack = ["dep:miniz_oxide"]
 # Seats for connections that proved nothing yet, and places for the links of proven peers.
 places = ["dep:coqui-builder", "coqui-builder/derive"]
+# Channels to an address (module `address`), a feature for each carrier. A build with none of them has none of what they need.
+# A TCP connection.
+tcp = ["address", "dep:socket2"]
+# A named pipe or a Unix socket.
+pipe = ["address", "dep:coqui-transport-pipe"]
+# A WebSocket, over TLS too.
+websocket = ["address", "web", "coqui-transport-web/websocket"]
+# WebTransport over QUIC, and the certificate a listener makes for itself.
+webtransport = ["address", "web", "coqui-transport-web/webtransport", "coqui-peer-tls/generate"]
+# A serial line.
+serial = ["address", "dep:coqui-transport-serial"]
+# A program started here, over its standard streams.
+stdio = ["address", "coqui-transport/process"]
+# What reading an address needs, and what both web carriers do: the carriers turn these on, alone they add nothing.
+address = ["dep:guamo", "dep:coqui-builder", "coqui-builder/derive"]
+web = ["dep:coqui-transport-web", "dep:coqui-peer-tls", "dep:coqui-peer", "dep:rustls", "dep:url"]
 # The `cabuya` program: pairing, serving, connecting and forwarding from a command line.
 cli = ["sealed", "forward", "places", "dep:clap"]
 
@@ -37,7 +53,16 @@ coqui-builder = { git = "https://github.com/Boriken-Dev/coqui-builder", rev = "c
 coqui-peer-webcrypto = { git = "https://github.com/Boriken-Dev/coqui-peer-webcrypto", rev = "784cb5ea5227fc979df510c7befe47dd19ce33eb", features = ["pin"], optional = true }
 # The Noise method, with `pin` for PIN pairing inside its session.
 coqui-peer-noise = { git = "https://github.com/Boriken-Dev/coqui-peer-noise", rev = "516fd5d6b3209f4b002acae4b97482f3d3435a4f", features = ["pin"], optional = true }
-# Ending a connection with a reset, which std cannot do.
+# Reads an address and says which part of it may be a secret.
+guamo = { git = "https://github.com/Boriken-Dev/guamo", rev = "d5a0e3377beaf42619d775ab3bf2adc1e77eb43b", optional = true }
+coqui-transport-pipe = { git = "https://github.com/Boriken-Dev/coqui-transport-pipe", rev = "407b50e4be0c5acb4ad786d4b7222da668b7d02c", features = ["channel"], optional = true }
+coqui-transport-serial = { git = "https://github.com/Boriken-Dev/coqui-transport-serial", rev = "b5e8011628857576e1cc3f602e157c25d874fa30", optional = true }
+coqui-transport-web = { git = "https://github.com/Boriken-Dev/coqui-transport-web", rev = "796ef0bba925861dd892b2920183240efb863c48", optional = true }
+# The TLS of the web carriers: trust by roots or by a certificate's hash.
+coqui-peer-tls = { git = "https://github.com/Boriken-Dev/coqui-peer-tls", rev = "c3d665a5821a415fb6d83a488282bab2baca1e9a", features = ["platform-roots"], optional = true }
+rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"], optional = true }
+url = { version = "2.5", optional = true }
+# Ending a connection with a reset and sizing a socket's buffers, which std cannot do.
 socket2 = { version = "0.6", optional = true }
 # Address networks and port ranges, for the targets a `tcp/1` grant may name by pattern.
 coqui-net-acl = { git = "https://github.com/Boriken-Dev/coqui-net-acl", rev = "c8e7f7c1c566ba050df36277711c369c40f64514", optional = true }
@@ -109,3 +134,9 @@ required-features = ["sealed"]
 [[test]]
 name = "packed"
 required-features = ["pack"]
+
+# The program it starts is itself, so nothing else may write to its standard output.
+[[test]]
+name = "started"
+required-features = ["stdio"]
+harness = false

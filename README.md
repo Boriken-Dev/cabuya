@@ -37,10 +37,12 @@ cargo add cabuya --git https://github.com/Boriken-Dev/cabuya
 | `sealed` | `auth` and `pairing`, with `coqui-peer`, `coqui-peer-noise` and `coqui-peer-webcrypto` | no |
 | `forward` | `forward`, with `socket2` and `coqui-net-acl` | no |
 | `places` | `places`, with `coqui-builder` | no |
+| `tcp`, `pipe`, `websocket`, `webtransport`, `serial`, `stdio` | `address`, over that carrier: channels to and from an address | no |
 | `cli` | the `cabuya` program (`sealed`, `forward`, `places` and `clap`) | no |
 | `pack` | messages packed with raw deflate, with `miniz_oxide` | no |
 
-Without a feature the crate needs only `coqui-transport` and `serde_json`: a streams-only user carries no cryptography.
+Without a feature the crate needs only `coqui-transport` and `serde_json`: a streams-only user carries no cryptography. A carrier brings
+what it needs and no more: TLS and QUIC come with `websocket` and `webtransport` alone.
 
 ## Quick start
 
@@ -56,7 +58,7 @@ use coqui_transport::{Channel, StreamChannelBuilder, memory};
 let (one, other) = memory::pipe(1 << 16);
 let channel = |stream| {
     StreamChannelBuilder::new()
-        .codec(LengthPrefix::u32_le())
+        .codec(LengthPrefix::u32_be())
         .stream(stream)
         .build()
 };
@@ -95,6 +97,7 @@ cabuya pair --join HOST:7711 --name box --pin PIN   # on this one
 
 | Module | Purpose |
 | --- | --- |
+| `address` (a carrier) | opening and listening at `tcp://`, `pipe://`, `ws://`, `wss://`, `webtransport://`, `serial://` or `stdio://`, and connecting to a proven peer there |
 | `mux` | named streams inside one link: frames, limits, flow control, ends |
 | `link` | serving a link under grants, with a capability document and admission, and joining a stream of one link to a stream of another |
 | `peers` | a peer's claims and grants, behind a store trait, and audit events |

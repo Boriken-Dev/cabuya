@@ -3,6 +3,26 @@
 #![forbid(unsafe_code)]
 #![allow(clippy::std_instead_of_core, clippy::std_instead_of_alloc)]
 
+#[cfg(any(
+    feature = "tcp",
+    feature = "pipe",
+    feature = "websocket",
+    feature = "webtransport",
+    feature = "serial",
+    feature = "stdio"
+))]
+#[cfg_attr(
+    docsrs,
+    doc(cfg(any(
+        feature = "tcp",
+        feature = "pipe",
+        feature = "websocket",
+        feature = "webtransport",
+        feature = "serial",
+        feature = "stdio"
+    )))
+)]
+pub mod address;
 pub mod ask;
 #[cfg(feature = "sealed")]
 #[cfg_attr(docsrs, doc(cfg(feature = "sealed")))]

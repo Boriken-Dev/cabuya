@@ -7,10 +7,17 @@ Header-file-style reference for the `cabuya` crate: every public item with its s
 | `sealed` | `auth` and `pairing`; `coqui-peer`, `coqui-peer-noise` and `coqui-peer-webcrypto` (each with `pin`), `coqui-builder` | no |
 | `forward` | `forward`; `socket2`, `coqui-net-acl` | no |
 | `places` | `places`; `coqui-builder` with its derive (`syn`, `quote`) | no |
+| `tcp` | `address` over TCP; `socket2` | no |
+| `pipe` | `address` over named pipes and Unix sockets; `coqui-transport-pipe` | no |
+| `websocket` | `address` over `ws` and `wss`; `coqui-transport-web`, `coqui-peer-tls`, `rustls`, `url` | no |
+| `webtransport` | `address` over WebTransport; those of `websocket`, with QUIC and a small Tokio runtime inside the carrier | no |
+| `serial` | `address` over a serial line; `coqui-transport-serial` | no |
+| `stdio` | `address` over a started program's standard streams; `coqui-transport/process` | no |
+| `address`, `web` | nothing alone: what the carriers above share (`guamo`, `coqui-builder` with its derive) | no |
 | `cli` | the `cabuya` program (`sealed`, `forward`, `places`, `clap`); no library item | no |
 | `pack` | messages packed with raw deflate: without it `pack_from` does nothing and it never says it unpacks; `miniz_oxide` | no |
 
-MSRV Rust 1.89. Version `0.0.0-alpha.0`, not published. A default build depends on `coqui-transport` (by revision, no default features; its `Channel` and `Failure` are what every link and stream is generic over) and `serde_json`. Nothing is re-exported at the root but `Error`; the public modules are `ask`, `mux`, `link` and `peers`, with `auth` and `pairing` under `sealed`, `forward` under `forward` and `places` under `places`. No `unsafe` code.
+MSRV Rust 1.89. Version `0.0.0-alpha.0`, not published. A default build depends on `coqui-transport` (by revision, no default features; its `Channel` and `Failure` are what every link and stream is generic over) and `serde_json`. Nothing is re-exported at the root but `Error`; the public modules are `ask`, `mux`, `link` and `peers`, with `auth` and `pairing` under `sealed`, `forward` under `forward`, `places` under `places` and `address` under any carrier. No `unsafe` code.
 
 ## `cabuya::mux`
 
@@ -385,15 +392,71 @@ A stream ended any way but in order resets the connection, so a cut-short transf
 
 Gotchas: whoever can connect to a `listen`er gets what this peer was granted, so bind it to loopback. `Limits::max_message` has to allow 16 KiB. A name is resolved by the side connecting, each time, so a grant on a name trusts that name's DNS.
 
+## `cabuya::address` (feature `tcp`, `pipe`, `websocket`, `webtransport`, `serial` or `stdio`)
+
+```rust
+#[non_exhaustive] pub enum Carrier { Tcp, Pipe, WebSocket, WebTransport, Serial, Stdio }   // Copy, Ord, Hash, Display (its feature's name)
+pub const Carrier::ALL: [Carrier; 6]; pub fn Carrier::of_scheme(scheme: &str) -> Option<Carrier>; pub const fn Carrier::is_built(self) -> bool; pub const fn Carrier::name(self) -> &'static str
+pub struct Carriers;    // Copy; Default: every carrier but Serial and Stdio
+pub const Carriers::NONE; pub fn Carriers::of(impl IntoIterator<Item = Carrier>) -> Carriers; pub const fn Carriers::and(self, Carrier) -> Carriers; pub const fn Carriers::has(self, Carrier) -> bool
+
+pub struct Address;     // Clone, Eq, FromStr, Display; Display and Debug hide a command's arguments and a query
+pub fn Address::parse(text: &str) -> Result<Address, AddressError>   // resolves and opens nothing
+pub const fn Address::carrier(&self) -> Carrier; pub fn Address::as_str_with_secrets(&self) -> &str
+#[non_exhaustive] pub enum AddressError { NoScheme, UnknownScheme(String), NotBuilt(Carrier), Malformed(String), Credentials, NoPort, Extra(&'static str), Serial(SerialError), Command(CommandError) }   // quotes at most the scheme
+
+pub const UNPROVEN_MESSAGE: usize = 3072;
+#[non_exhaustive] pub struct ChannelLimits { pub max_message: usize, pub read_ahead: usize, pub queued_bytes: usize, pub send: Duration, pub tcp_send_buffer: Option<usize>, pub tcp_receive_buffer: Option<usize> }   // Copy, Describe, Default: 3072, 1, 1 MiB, 10 s, None, None; non_defaults()
+#[non_exhaustive] pub struct Opening { pub carriers: Carriers, pub within: Duration /* 10 s, for all of it */, pub limits: ChannelLimits, pub sockets: Option<PathBuf>, pub same_user: bool, pub trust: ServerTrust /* web */, pub mtu: Mtu /* webtransport */, pub fallback: Option<Address> /* both web carriers */ }   // Clone, Default
+pub fn open(address: &Address, opening: &Opening) -> Result<Box<dyn Channel>, OpenError>   // the other end has proved NOTHING
+pub fn own_streams(limits: &ChannelLimits) -> io::Result<Box<dyn Channel>>   // this process's own standard streams, for a program opened as stdio://
+#[non_exhaustive] pub enum OpenError { NotTaken(Carrier), Unresolved(String), Settings(String), OtherUser, Failed(Vec<Tried>) }; pub fn OpenError::failure(&self) -> Failure
+#[non_exhaustive] pub struct Tried { pub at: String, pub failure: Failure, pub why: String }
+
+// with `sealed`
+#[non_exhaustive] pub struct Proving { pub within: Duration /* 15 s */, pub session_message: usize, pub read_ahead: usize /* 16 */ }; pub const fn Proving::new(session_message: usize) -> Proving
+pub fn connect(address: &Address, opening: &Opening, proof: &Proof, proving: &Proving) -> Result<Connected, ConnectError>
+#[non_exhaustive] pub struct Connected { pub channel: Box<dyn Channel>, pub session: Session, pub peer: PeerId }   // then Sealed::new(&channel, session) or Sealed::owning(channel, session)
+#[non_exhaustive] pub enum ConnectError { NoTrust(Error), Open(OpenError), Proof(Error) }
+
+// with `tcp`, `pipe`, `websocket` or `webtransport`
+#[non_exhaustive] pub struct Listening { pub carriers: Carriers, pub limits: ChannelLimits, pub sockets: Option<PathBuf>, pub socket_mode: Option<u32>, pub remote_clients: bool, pub origins: Origins, pub certificate: Option<(PathBuf, PathBuf)>, pub made: MadeSettings /* webtransport */, pub mtu: Mtu /* webtransport */, pub told: Told }   // Clone, Default
+#[non_exhaustive] pub enum Origins { None /* default */, These(Vec<String>), Any }
+#[non_exhaustive] pub struct MadeSettings { pub keep: Option<PathBuf>, pub valid_for: Duration /* 13 days */, pub backdate: Duration /* 1 h */ }
+pub fn Listener::bind(address: &Address, listening: &Listening) -> Result<Listener, ListenError>; pub const fn Listener::address(&self) -> &Address; pub fn Listener::certificate_hash(&self) -> Option<String>
+pub fn Listener::accept(&self, wait: Duration) -> io::Result<Option<Arrival>>   // before the carrier's handshake; Err ends the listener
+pub const fn Arrival::source(&self) -> Option<SocketAddr>; pub const fn Arrival::program(&self) -> Option<&OsIdentity> /* pipe */; pub fn Arrival::open(self) -> Result<Box<dyn Channel>, Failure>   // Cancelled once its Ender ended it
+pub fn Arrival::ender(&self) -> Ender; pub fn Ender::end(&self)   // Ender: Clone. Ends the connection from any thread, before, during or after open; does not wait
+#[non_exhaustive] pub enum ListenError { NotTaken(Carrier), OneEnd(Carrier), Settings(String), Bind(String) }
+#[non_exhaustive] pub enum ListenEvent { NotTaken(String), OutOfResources(String), CertificateRenewed(String), CertificateNotMade(String) }; pub fn Told::new(impl Fn(&ListenEvent) + Send + Sync + 'static) -> Told   // Default: nobody
+
+// with `websocket` or `webtransport`
+#[non_exhaustive] pub struct ServerTrust { pub roots: Vec<PathBuf>, pub pins: Vec<PeerId>, pub clock_skew: Duration }; pub fn ServerTrust::pin(&mut self, text: &str) -> Result<(), PinError>
+// with `serial`
+#[non_exhaustive] pub struct SerialOptions { pub baud: Option<u32>, pub data_bits, pub parity, pub stop_bits, pub flow_control }; pub fn SerialOptions::set(&mut self, key: &str, value: &str) -> Result<(), SerialError>; pub fn SerialOptions::or(self, fallback: Self) -> Self
+```
+
+`tcp://HOST:PORT`, `pipe://NAME`, `pipe:///PATH` and `unix:///PATH`, `ws://` and `wss://HOST[:PORT][/PATH]`, `webtransport://HOST:PORT[/PATH]`, `serial://PORT?baud=115200` (and `data_bits`, `parity`, `stop_bits`, `flow_control`), `stdio://PROGRAM ARGUMENT…` (quotes group, nothing is an escape, no shell). None takes a user or a password.
+
+- `open` proves nothing: run a proof before anything else crosses, or use `connect`, which needs a proof that says whom it admits (`ProofBuilder::responders`) and refuses one that does not before it opens anything. Until then a channel takes messages of `UNPROVEN_MESSAGE` bytes, one read ahead; a host that opens a channel itself raises both once the peer is proven.
+- `serial` opens a device and `stdio` starts a program, so an address that came from elsewhere reaches neither unless `carriers` names them. The check comes before any name is resolved.
+- `pipe://NAME` on Unix is looked up in `sockets`, which the caller gives: nothing is read from the environment. Without it a name is `Settings`.
+- Streams of bytes (TCP, pipe, `stdio`) carry each message after its length, `u32` big-endian; a serial line uses COBS with a check of each frame.
+- A page of a browser is let in only from an origin that `origins` lists. A program sends none and is not asked.
+- `webtransport` without `certificate` makes its own and callers pin its hash. Give `made.keep` a file, or the hash changes at every start; it changes anyway at half the certificate's life, and `Told` hears the new one.
+- `accept` returns before a TLS or WebSocket handshake: call `Arrival::open` on the connection's own thread. One connection that fails, and running out of descriptors, go to `Told` and the listener goes on. Over a WebSocket and WebTransport a listener that failed cannot be told from one bad connection: `accept` answers no error, and `NotTaken` comes again and again.
+- A silent caller holds a thread and a socket until the handshake's limit. Give `Lobby::enter` the `end` of its `Ender`: `let ender = arrival.ender(); lobby.enter(source, move || ender.end())`.
+- A `ws`, `wss` or `webtransport` listener serves every path, so an address to listen on has neither a path nor a query (`ListenError::Settings`).
+
 ## The `cabuya` program (feature `cli`)
 
 `cargo install --git https://github.com/Boriken-Dev/cabuya --features cli`; the binary adds no library item. Global options: `--home DIR` (else `CABUYA_HOME`, else `%APPDATA%\cabuya` on Windows, `$XDG_CONFIG_HOME/cabuya` or `~/.config/cabuya`), `--method noise|webcrypto` (only for an identity that does not exist yet), `--grants FILE` (for `serve`, `pair`, `grant` and `revoke`; default `grants.json` in the folder). The folder holds `identity`, `served/` and `dialed/` (coqui-peer trust stores), `grants.json` (`FilePeers`) and `hosts.json`.
 
 ```text
 cabuya id                                           # prints "<peer id> <method>"; creates the identity
-cabuya pair [--listen ADDR=0.0.0.0:7710] [--grant TOKEN]...    # prints listening/peer/pin lines, pairs one joiner, "paired <id>", exits 0
-cabuya pair --join ADDR --name NAME [--pin PIN] [--at SERVE_ADDR]   # no --pin: one line of stdin; prints "paired NAME <host id>", "this-peer <id>"
-cabuya serve [--listen ADDR=0.0.0.0:7711] [--pair [--grant TOKEN]...]   # runs until stopped; events and refusals on stderr
+cabuya pair [--listen ADDR=tcp://0.0.0.0:7710] [--grant TOKEN]...    # prints listening/certificate (webtransport)/peer/pin lines, pairs one joiner, "paired <id>", exits 0
+cabuya pair --join ADDR --name NAME [--pin PIN] [--at SERVE_ADDR] [--certificate HASH]   # no --pin: one line of stdin; prints "paired NAME <host id>", "this-peer <id>"
+cabuya serve [--listen ADDR=tcp://0.0.0.0:7711] [--pair [--grant TOKEN]...]   # runs until stopped; events and refusals on stderr
 cabuya grant PEER TOKEN...      # TOKEN: a protocol, or tcp/1:HOST:PORT (a Rule); the latter also grants tcp/1
 cabuya revoke PEER [TOKEN...]   # no TOKEN: drops the peer's record and its key
 cabuya connect HOST (TARGET | --stream PROTOCOL [--metadata TEXT])   # one stream on stdin/stdout; an ssh ProxyCommand
@@ -401,7 +464,9 @@ cabuya forward HOST --local [ADDR:]PORT=TARGET ...                   # prints "l
 cabuya hosts | cabuya forget NAME
 ```
 
-Gotchas: a link is `u32` little-endian length-prefixed messages over TCP, proved with the pinned key of the named host (`dialed/`), so a host that presents another key is refused. A proved channel takes the record of a full mux frame (`Limits::default().largest_frame()`). `serve` re-reads the grants file on every question and re-checks running streams each second, and a revoked key ends them (`Revoked`). A PIN lasts ten minutes and one attempt. Exit codes: 0 done, 2 any failure with its reason on stderr. One identity has one method, so a host of the other method needs another `--home`. The program does not reconnect. `serve` holds 16 connections that proved nothing, 4 from one address (`places::SeatLimits`), where a newcomer ends one that waited, and 64 links, 16 of one peer, where one more is refused.
+An `ADDR` is one of [`address`](#cabuyaaddress), every carrier in it, or `HOST:PORT` for TCP; `pipe://NAME` on Unix is a socket in the folder's `sockets/`. `serial` and `stdio` are dialed only. `--certificate` pins what a `webtransport` or `wss` listener presents, and `hosts.json` keeps it. `serve` lets no page of a browser in and has no option for a certificate of its own, so it does not listen on `wss`.
+
+Gotchas: a link is proved with the pinned key of the named host (`dialed/`), so a host that presents another key is refused. A proved channel takes the record of a full mux frame (`Limits::default().largest_frame()`). `serve` re-reads the grants file on every question and re-checks running streams each second, and a revoked key ends them (`Revoked`). A PIN lasts ten minutes and one attempt. Exit codes: 0 done, 2 any failure with its reason on stderr. One identity has one method, so a host of the other method needs another `--home`. The program does not reconnect. `serve` holds 16 connections that proved nothing, 4 from one address (`places::SeatLimits`), where a newcomer ends one that waited, and 64 links, 16 of one peer, where one more is refused.
 
 ## Errors
 

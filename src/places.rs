@@ -133,7 +133,12 @@ impl<S: Clone + Eq> Lobby<S> {
     }
 
     /// Seats a connection from `source`. `end` closes it when its seat is needed, and must not block: whoever enters next waits
-    /// for it.
+    /// for it. Where closing waits for the peer, `end` shuts the socket, sets a flag that the serving thread looks at, or closes on
+    /// a thread of its own. It has to end a carrier's handshake too, or a silent caller keeps its thread and socket after the seat
+    /// is gone: for a connection from `address::Listener`, call `address::Ender::end`.
+    ///
+    /// A connection whose source is not known, such as one over a pipe, gets a source of its own: with one value for all of them
+    /// they would push each other out. The total still holds them.
     ///
     /// When its source has all the seats one may have, the one of them that waited longest is ended. When every seat is taken, the
     /// one that waited longest of a source that holds the most is, so a few sources do not push out one that holds a single seat.
@@ -317,7 +322,7 @@ impl<P: Clone + Eq, S: Clone + Eq> Places<P, S> {
     }
 
     /// A place for the link of `holder`, or `None` when there is none, and then no link has ended for it. `end` closes the link
-    /// when it gives way or stood unused for too long, and must not block.
+    /// when it gives way or stood unused for too long, and must not block, as in [`Lobby::enter`].
     pub fn enter(
         &self,
         holder: Holder<P, S>,
