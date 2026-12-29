@@ -10,9 +10,8 @@ const PING = 4;
 const PONG = 5;
 const MORE = 6;
 const FINISH = 7;
-const TAKES = 8;
-const PACKED = 9;
-/** The bit of `takes` for raw deflate. */
+const PACKED = 8;
+/** The bit, in a `credit` on stream 0, that says raw deflate is unpacked. */
 const DEFLATE = 1;
 const HEADER = 5;
 const REASONS = ['done', 'refused', 'broken', 'superseded', 'revoked'];
@@ -31,8 +30,6 @@ export const DEFAULT_LIMITS = Object.freeze({
   maxMetadata: 4096,
   maxPendingOpens: 8,
   maxOpensPerMinute: 600,
-  /** Whether to tell the peer that packed messages are unpacked here. False for a peer too old to know the frame. */
-  takesPacked: true,
 });
 
 /** A protocol token: printable ASCII with no spaces, commas or equals signs, so it can go in a DNS-SD record as it is. */
@@ -60,9 +57,6 @@ export function encodeFrame(frame) {
   } else if (frame.kind === 'data' || frame.kind === 'more' || frame.kind === 'packed') {
     kind = frame.kind === 'data' ? DATA : frame.kind === 'more' ? MORE : PACKED;
     body = frame.body;
-  } else if (frame.kind === 'takes') {
-    kind = TAKES;
-    body = Uint8Array.of(frame.codings);
   } else if (frame.kind === 'finish') {
     kind = FINISH;
     body = new Uint8Array();
@@ -114,8 +108,6 @@ export function decodeFrame(bytes) {
       return body.length > 0 ? { kind: 'more', stream, body: body.slice() } : null;
     case PACKED:
       return body.length > 0 ? { kind: 'packed', stream, body: body.slice() } : null;
-    case TAKES:
-      return stream === 0 && body.length === 1 ? { kind: 'takes', codings: body[0] } : null;
     case FINISH:
       return body.length === 0 ? { kind: 'finish', stream } : null;
     case CREDIT: {
@@ -233,7 +225,7 @@ class Stream {
 
   /** Sends one admitted message, its plain length already taken from the credit. */
   #dispatch(body) {
-    const packing = this.packFrom !== null && body.length >= this.packFrom && this.mux.peerTakes && this.mux.packs;
+    const packing = this.packFrom !== null && body.length >= this.packFrom && this.mux.peerUnpacks && this.mux.packs;
     // A copy where the bytes are read later, since the caller may use its buffer again after trySend.
     const message = packing || this.#queued > 0 ? new Uint8Array(body) : body;
     this.#unstarted += 1;
@@ -384,7 +376,7 @@ class Mux {
   minuteBegan = Date.now();
   accepting = new Waiters();
   opening = Promise.resolve();
-  peerTakes = false;
+  peerUnpacks = false;
 
   constructor(link, side, limits) {
     this.link = link;
@@ -393,7 +385,7 @@ class Mux {
     this.nextStream = side === 'dialed' ? 1 : 2;
     this.peerIsOdd = side === 'answered';
     this.packs = canPack();
-    this.unpacks = limits.takesPacked && canUnpack();
+    this.unpacks = canUnpack();
     /** Whether nothing is left to say about unpacking. */
     this.told = !this.unpacks;
   }
@@ -410,7 +402,7 @@ class Mux {
   tell() {
     if (this.told || this.ended !== null) return;
     this.told = true;
-    new Promise((resolve) => resolve(this.link.send(encodeFrame({ kind: 'takes', codings: DEFLATE })))).catch(() => {});
+    new Promise((resolve) => resolve(this.link.send(encodeFrame({ kind: 'credit', stream: 0, bytes: DEFLATE })))).catch(() => {});
   }
 
   /** Whether the peer may open one more: a stream it has ended is not open, up to `maxEnded` of them. */
@@ -468,8 +460,9 @@ class Mux {
       return undefined;
     }
     if (frame.kind === 'pong') return undefined;
-    if (frame.kind === 'takes') {
-      this.peerTakes = (frame.codings & DEFLATE) !== 0;
+    // No stream has id 0: what its credit counts is codings.
+    if (frame.kind === 'credit' && frame.stream === 0) {
+      this.peerUnpacks = (frame.bytes & DEFLATE) !== 0;
       return undefined;
     }
     if (frame.kind === 'packed' && !(this.unpacks && this.told)) return this.lost('protocol');

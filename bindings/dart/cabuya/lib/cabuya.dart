@@ -21,10 +21,9 @@ const int _ping = 4;
 const int _pong = 5;
 const int _more = 6;
 const int _finish = 7;
-const int _takes = 8;
-const int _packed = 9;
+const int _packed = 8;
 
-/// The bit of `takes` for raw deflate.
+/// The bit, in a `credit` on stream 0, that says raw deflate is unpacked.
 const int _deflate = 1;
 const int _header = 5;
 const int _maxProtocol = 64;
@@ -86,8 +85,6 @@ sealed class Frame {
         return body.isNotEmpty
             ? PackedFrame(stream, Uint8List.fromList(body))
             : null;
-      case _takes:
-        return stream == 0 && body.length == 1 ? TakesFrame(body[0]) : null;
       case _credit:
         if (body.length != 4) return null;
         final credit = ByteData.sublistView(body).getUint32(0, Endian.little);
@@ -154,16 +151,6 @@ final class MoreFrame extends Frame {
   Uint8List get _body => body;
 }
 
-/// The codings the sending side unpacks, one bit each: bit 0 is raw deflate.
-final class TakesFrame extends Frame {
-  const TakesFrame(this.codings) : super(0);
-  final int codings;
-  @override
-  int get _kind => _takes;
-  @override
-  Uint8List get _body => Uint8List.fromList([codings]);
-}
-
 /// The last or only part of a packed message. With the [MoreFrame]s before it, it is the message's length, a u32,
 /// little-endian, then the message in raw deflate.
 final class PackedFrame extends Frame {
@@ -175,6 +162,8 @@ final class PackedFrame extends Frame {
   Uint8List get _body => body;
 }
 
+/// How many bytes more the peer may send on a stream. On stream 0, which is no stream, it is instead the codings the
+/// sending side unpacks, one bit each: bit 0 is raw deflate.
 final class CreditFrame extends Frame {
   const CreditFrame(super.stream, this.bytes);
   final int bytes;
@@ -247,7 +236,6 @@ final class MuxLimits {
     this.maxPendingOpens = 8,
     this.maxOpensPerMinute = 600,
     this.heartbeat,
-    this.takesPacked = true,
   });
   final int maxStreams;
   final int maxPerProtocol;
@@ -267,9 +255,6 @@ final class MuxLimits {
   final int maxPendingOpens;
   final int maxOpensPerMinute;
   final Heartbeat? heartbeat;
-
-  /// Whether to tell the peer that packed messages are unpacked here. False for a peer too old to know the frame.
-  final bool takesPacked;
 }
 
 /// A stream ended other than in order, or was used after that.
@@ -386,7 +371,7 @@ final class MuxStream {
     final packing =
         least != null &&
         message.length >= least &&
-        _mux._peerTakes &&
+        _mux._peerUnpacks &&
         _mux._packs;
     // A copy where the bytes are read later, since the caller may use its buffer again after trySend.
     final kept = packing || _queued > 0 ? Uint8List.fromList(message) : message;
@@ -554,7 +539,7 @@ final class Mux {
   }) : _sendRaw = send,
        _side = side,
        _nextStream = side == Side.dialed ? 1 : 2 {
-    _unpacks = limits.takesPacked && pack.canUnpack;
+    _unpacks = pack.canUnpack;
     _told = !_unpacks;
     if (side == Side.answered) _tell();
     if (first != null) _take(first);
@@ -600,7 +585,7 @@ final class Mux {
 
   /// Whether nothing is left to say about unpacking.
   late bool _told;
-  bool _peerTakes = false;
+  bool _peerUnpacks = false;
 
   /// Why the link ended, or null while it is up.
   String? get ended => _ended;
@@ -620,8 +605,8 @@ final class Mux {
   void _tell() {
     if (_told || _ended != null) return;
     _told = true;
-    final takes = const TakesFrame(_deflate).encode();
-    unawaited(Future.sync(() => _sendRaw(takes)).catchError((Object _) {}));
+    final unpacks = const CreditFrame(0, _deflate).encode();
+    unawaited(Future.sync(() => _sendRaw(unpacks)).catchError((Object _) {}));
   }
 
   int _countOf(String protocol) =>
@@ -699,8 +684,9 @@ final class Mux {
         } else if (stream != null) {
           _part(stream, body, last: true, packed: true);
         }
-      case TakesFrame(codings: final codings):
-        _peerTakes = codings & _deflate != 0;
+      // No stream has id 0: what its credit counts is codings.
+      case CreditFrame(stream: 0, bytes: final codings):
+        _peerUnpacks = codings & _deflate != 0;
       case CreditFrame(bytes: final bytes):
         if (stream != null) {
           // No lower bound: it goes below zero by a long message, and a shift that wide is zero on the web.

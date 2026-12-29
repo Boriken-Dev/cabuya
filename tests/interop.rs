@@ -273,14 +273,13 @@ macro_rules! stack {
     };
 }
 
-/// This crate's limits for a link with `agentic-peer` as it is pinned, which was built before `takes` and ends a link on one.
-fn towards_older() -> cabuya::mux::Limits {
-    let mut limits = cabuya::mux::Limits::default();
-    limits.takes_packed = false;
-    limits
-}
-
-stack!(link_side, cabuya, Current, coqui_transport, towards_older());
+stack!(
+    link_side,
+    cabuya,
+    Current,
+    coqui_transport,
+    cabuya::mux::Limits::default()
+);
 stack!(
     peer_side,
     agentic_peer,
@@ -441,7 +440,7 @@ fn flow_both_ways(this_crate_dials: bool) {
     let ours_on = if this_crate_dials { &near } else { &far };
     let theirs_on = if this_crate_dials { &far } else { &near };
     let (ours, theirs) = (Current(ours_on), Previous(theirs_on));
-    let mut our_limits = towards_older();
+    let mut our_limits = cabuya::mux::Limits::default();
     our_limits.window = 8;
     our_limits.max_frame = 16;
     our_limits.send_wait = Duration::from_secs(10);

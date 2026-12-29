@@ -1,6 +1,6 @@
 //! The frame vectors are the wire: this crate decodes every valid vector to a frame that encodes back to its bytes, and
-//! refuses every invalid one. So does the pinned `agentic-peer`, which speaks the same wire, for the frames it has: it was
-//! built before `takes` (8) and `packed` (9).
+//! refuses every invalid one. So does the pinned `agentic-peer`, which speaks the same wire, for the frames it has: it has
+//! no `packed` (8).
 #![allow(clippy::std_instead_of_core, clippy::std_instead_of_alloc)]
 
 const VECTORS: &str = include_str!("../vectors/mux.json");
@@ -28,7 +28,7 @@ fn vectors(key: &str) -> Vec<(String, Vec<u8>)> {
 }
 
 /// The first kind the pinned `agentic-peer` does not have.
-const TAKES: u8 = 8;
+const PACKED: u8 = 8;
 
 #[test]
 fn every_valid_vector_round_trips_in_this_crate_and_in_agentic_peer() {
@@ -37,7 +37,7 @@ fn every_valid_vector_round_trips_in_this_crate_and_in_agentic_peer() {
     for (name, bytes) in &valid {
         let ours = cabuya::mux::Frame::decode(bytes).unwrap_or_else(|| panic!("{name}"));
         assert_eq!(&ours.encode(), bytes, "{name}");
-        if bytes[0] >= TAKES {
+        if bytes[0] >= PACKED {
             assert!(agentic_peer::mux::Frame::decode(bytes).is_none(), "{name}");
             continue;
         }

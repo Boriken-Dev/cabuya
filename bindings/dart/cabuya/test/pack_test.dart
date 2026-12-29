@@ -64,10 +64,18 @@ final class _End {
 
   int get bytes => sent.fold(0, (sum, message) => sum + message.length);
   Iterable<Frame> get frames => sent.map((message) => Frame.decode(message)!);
-  List<Type> get kinds => [for (final frame in frames) frame.runtimeType];
+
+  /// Each frame's kind, a credit on stream 0 named for what it says.
+  List<Type> get kinds => [
+    for (final frame in frames)
+      frame is CreditFrame && frame.stream == 0 ? _Unpacks : frame.runtimeType,
+  ];
 }
 
-/// A link with one stream open on it, and each side's say of what it takes arrived.
+/// Stands in a list of kinds for a credit on stream 0.
+abstract final class _Unpacks {}
+
+/// A link with one stream open on it, and each side's say of what it unpacks arrived.
 Future<
   ({
     _End a,
@@ -198,48 +206,66 @@ void main() {
     },
   );
 
-  test('a peer that takes nothing gets everything plain', () async {
-    final (:a, :stream, :incoming, b: _, client: _, server: _) = await _joined(
-      server: const MuxLimits(takesPacked: false),
-    );
-    stream.packFrom = 1;
-    await stream.send(_listing(100));
-    expect(await incoming.receive().timeout(_wait), _listing(100));
-    expect(a.kinds, isNot(contains(PackedFrame)));
+  test('a peer that never says it unpacks is sent everything plain', () async {
+    for (final side in Side.values) {
+      final peer = _Against(side: side);
+      final MuxStream stream;
+      if (side == Side.answered) {
+        peer.frame(OpenFrame(1, 'x'));
+        stream = (await peer.mux.accept().timeout(_wait))!;
+      } else {
+        stream = await peer.mux.open('x');
+      }
+      // Credit on the stream itself says nothing about what the peer unpacks.
+      peer.frame(const CreditFrame(1, 1));
+      await _settled();
+      stream.packFrom = 1;
+      await stream.send(_listing(100)).timeout(_wait);
+      expect(
+        peer.sent.whereType<DataFrame>().single.body,
+        _listing(100),
+        reason: '$side',
+      );
+      expect(peer.sent.whereType<PackedFrame>(), isEmpty, reason: '$side');
+      expect(peer.mux.ended, isNull, reason: '$side');
+    }
   });
 
-  test('the side that connected opens before it says what it takes', () async {
-    final (:a, :b, client: _, server: _, stream: _, incoming: _) =
-        await _joined();
-    expect(a.kinds.take(2), [OpenFrame, TakesFrame]);
-    expect(b.kinds.first, TakesFrame);
-    expect(a.frames.whereType<TakesFrame>(), hasLength(1));
+  test(
+    'the side that connected opens before it says what it unpacks',
+    () async {
+      final (:a, :b, client: _, server: _, stream: _, incoming: _) =
+          await _joined();
+      expect(a.kinds.take(2), [OpenFrame, _Unpacks]);
+      expect(b.kinds.first, _Unpacks);
+      expect(a.kinds.where((kind) => kind == _Unpacks), hasLength(1));
 
-    final quiet = _End();
-    final other = _End();
-    final client = quiet.mux(
-      other,
-      Side.dialed,
-      const MuxLimits(heartbeat: Heartbeat(Duration(milliseconds: 5), 1000)),
-    );
-    final server = other.mux(quiet, Side.answered);
-    await _settled();
-    expect(
-      quiet.kinds,
-      isNot(contains(TakesFrame)),
-      reason: 'a ping is no answer',
-    );
-    final opened = await server.open('x');
-    await opened.send(_bytes('hello'));
-    await (await client.accept().timeout(_wait))!.receive().timeout(_wait);
-    await _settled();
-    expect(
-      quiet.kinds,
-      contains(TakesFrame),
-      reason: 'a side that opens none says it with its first answer',
-    );
-    await client.close();
-  });
+      final quiet = _End();
+      final other = _End();
+      final client = quiet.mux(
+        other,
+        Side.dialed,
+        const MuxLimits(heartbeat: Heartbeat(Duration(milliseconds: 5), 1000)),
+      );
+      final server = other.mux(quiet, Side.answered);
+      await _settled();
+      expect(
+        quiet.kinds,
+        isNot(contains(_Unpacks)),
+        reason: 'a ping is no answer',
+      );
+      final opened = await server.open('x');
+      await opened.send(_bytes('hello'));
+      await (await client.accept().timeout(_wait))!.receive().timeout(_wait);
+      await _settled();
+      expect(
+        quiet.kinds,
+        contains(_Unpacks),
+        reason: 'a side that opens none says it with its first answer',
+      );
+      await client.close();
+    },
+  );
 
   test('packing one stream does not hold another', () async {
     final (:client, :server, :stream, :incoming, a: _, b: _) = await _joined();
@@ -421,14 +447,11 @@ void main() {
 
   test('a packed frame to a side that said nothing ends the link', () async {
     final body = await _packed(_bytes('hello'));
-    for (final peer in [
-      _Against(limits: const MuxLimits(takesPacked: false)),
-      _Against(side: Side.dialed),
-    ]) {
-      peer.frame(PackedFrame(1, body));
-      await _settled();
-      expect(peer.mux.ended, 'protocol');
-    }
+    // The side that connected has not said it until it opens.
+    final peer = _Against(side: Side.dialed);
+    peer.frame(PackedFrame(1, body));
+    await _settled();
+    expect(peer.mux.ended, 'protocol');
   });
 
   test(

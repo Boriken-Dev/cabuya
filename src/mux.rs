@@ -26,10 +26,9 @@ const PING: u8 = 4;
 const PONG: u8 = 5;
 const MORE: u8 = 6;
 const FINISH: u8 = 7;
-const TAKES: u8 = 8;
-const PACKED: u8 = 9;
-/// The bit of a `takes` that says raw deflate.
-const DEFLATE: u8 = 1;
+const PACKED: u8 = 8;
+/// The bit, in a `credit` on stream 0, that says raw deflate is unpacked.
+const DEFLATE: u32 = 1;
 /// A kind, then a stream id.
 const HEADER: usize = 5;
 /// How often the reader of a channel that cannot be woken ([`Channel::can_wake`]) looks up to see whether the mux has ended, and a
@@ -113,9 +112,6 @@ pub struct Limits {
     pub open_wait: Duration,
     /// None sends nothing and notices only what the transport notices.
     pub heartbeat: Option<Heartbeat>,
-    /// Tell the peer that this side unpacks, so that it may pack what it sends; only a build with the `pack` feature says so.
-    /// A peer built before the `takes` frame ends the link on one: `false` for such a peer.
-    pub takes_packed: bool,
 }
 
 impl Limits {
@@ -146,7 +142,6 @@ impl Default for Limits {
             send_wait: Duration::from_millis(250),
             open_wait: Duration::from_millis(250),
             heartbeat: None,
-            takes_packed: true,
         }
     }
 }
@@ -226,11 +221,12 @@ pub enum Frame {
         /// This part, never empty.
         body: Vec<u8>,
     },
-    /// The receiver has read this many more bytes.
+    /// The receiver has read this many more bytes. On stream 0, which is no stream, it says instead what the sending side
+    /// unpacks, so that its peer may pack what it sends.
     Credit {
         /// The stream.
         stream: u32,
-        /// How many, never zero.
+        /// How many, never zero. On stream 0, a set of codings: bit 0 is raw deflate (RFC 1951), the other bits mean nothing.
         bytes: u32,
     },
     /// This side will send nothing more on the stream, and still reads.
@@ -251,11 +247,6 @@ pub enum Frame {
     Ping,
     /// It is.
     Pong,
-    /// This side unpacks these codings, so its peer may pack what it sends. It goes on stream 0.
-    Takes {
-        /// A set of codings: bit 0 is raw deflate (RFC 1951). The other bits mean nothing yet.
-        codings: u8,
-    },
     /// The last or only part of a packed message: the parts together are the message's length, a u32, little-endian, then the
     /// message in raw deflate.
     Packed {
@@ -298,7 +289,6 @@ impl Frame {
             }
             Self::Ping => (PING, 0, Vec::new()),
             Self::Pong => (PONG, 0, Vec::new()),
-            Self::Takes { codings } => (TAKES, 0, vec![*codings]),
             Self::Packed { stream, body } => (PACKED, *stream, body.clone()),
         };
         let mut out = Vec::with_capacity(HEADER + body.len());
@@ -352,10 +342,6 @@ impl Frame {
             }
             PING => (stream == 0 && body.is_empty()).then_some(Self::Ping),
             PONG => (stream == 0 && body.is_empty()).then_some(Self::Pong),
-            TAKES => match *body {
-                [codings] if stream == 0 => Some(Self::Takes { codings }),
-                _ => None,
-            },
             PACKED => (!body.is_empty()).then(|| Self::Packed {
                 stream,
                 body: body.to_vec(),
@@ -526,8 +512,8 @@ struct State {
     last_heard: Instant,
     /// A `ping` sent to size the windows is out, and its `pong` has not come.
     probing: bool,
-    /// The peer's last `takes` says it unpacks.
-    peer_takes: bool,
+    /// The peer's last `credit` on stream 0 says it unpacks.
+    peer_unpacks: bool,
     /// The tasks waiting for a stream to accept. All of them are woken for each, and those that find none come back here.
     acceptors: Vec<(Acceptor, Waker)>,
     next_acceptor: u64,
@@ -555,7 +541,8 @@ struct Shared {
     limits: Limits,
     stop: AtomicBool,
     side: Side,
-    /// This side's `takes` is on its way, so a packed message may reach it. Never set by a side that unpacks nothing.
+    /// What this side unpacks is on its way to the peer, so a packed message may reach it. Never set by a side that unpacks
+    /// nothing.
     told: AtomicBool,
 }
 
@@ -568,12 +555,16 @@ impl Shared {
         (stream % 2 == 1) == (self.side == Side::Answered)
     }
 
-    /// Sends this side's `takes`, once, if it unpacks. The side that connected calls this only after a frame of its own,
-    /// never before: a host tells a mux by its first message, an `open`.
+    /// Says, once, that this side unpacks, if it does: a `credit` on stream 0. The side that connected calls this only after
+    /// a frame of its own, never before: a host tells a mux by its first message, an `open`.
     fn tell<C: Channel>(&self, channel: &C) {
-        if pack::UNPACKS && self.limits.takes_packed && !self.told.swap(true, Ordering::SeqCst) {
+        if pack::UNPACKS && !self.told.swap(true, Ordering::SeqCst) {
             // A link that will not take it is reported by whatever uses it next.
-            let _ = control(channel, &Frame::Takes { codings: DEFLATE });
+            let unpacks = Frame::Credit {
+                stream: 0,
+                bytes: DEFLATE,
+            };
+            let _ = control(channel, &unpacks);
         }
     }
 
@@ -719,7 +710,7 @@ fn shared(side: Side, limits: Limits) -> Arc<Shared> {
             minute_began: Instant::now(),
             last_heard: Instant::now(),
             probing: false,
-            peer_takes: false,
+            peer_unpacks: false,
             acceptors: Vec::new(),
             next_acceptor: 0,
         }),
@@ -1262,8 +1253,9 @@ impl<C: Channel> Reader<'_, '_, C> {
                     }
                     told
                 }
-                Frame::Takes { codings } => {
-                    state.peer_takes = codings & DEFLATE != 0;
+                // No stream has id 0: what its credit counts is codings.
+                Frame::Credit { stream: 0, bytes } => {
+                    state.peer_unpacks = bytes & DEFLATE != 0;
                     true
                 }
                 Frame::Credit { stream, bytes } => {
@@ -1844,7 +1836,7 @@ impl<C: Channel> Stream<'_, C> {
         let mut tried = false;
         let mut state = self.shared.lock();
         loop {
-            let peer_takes = state.peer_takes;
+            let peer_unpacks = state.peer_unpacks;
             let entry = state.streams.get_mut(&self.id).ok_or(Failure::Protocol)?;
             if let Some(end) = &entry.ended {
                 return Err(end.failure().unwrap_or(Failure::PathLost));
@@ -1855,7 +1847,7 @@ impl<C: Channel> Stream<'_, C> {
             if entry.credit > 0 {
                 // Packed once there is room, so a send that would give up packs nothing, and outside the lock.
                 if !tried
-                    && peer_takes
+                    && peer_unpacks
                     && entry.pack_from.is_some_and(|least| message.len() >= least)
                 {
                     drop(state);
@@ -3121,7 +3113,7 @@ mod tests {
                 continue;
             };
             match Frame::decode(&message).unwrap() {
-                Frame::Takes { .. } => {}
+                Frame::Credit { stream: 0, .. } => {}
                 Frame::Open { stream: id, .. } => stream = Some(id),
                 Frame::Credit { bytes, .. } => credit += i64::from(bytes),
                 Frame::More { body, .. } => {
@@ -3514,7 +3506,7 @@ mod tests {
         }
     }
 
-    /// The next frame the mux sent, past its `takes`.
+    /// The next frame the mux sent, past what it says it unpacks.
     fn told(theirs: &Wire) -> Frame {
         loop {
             let message = theirs
@@ -3524,10 +3516,39 @@ mod tests {
                 .recv_timeout(Duration::from_secs(5))
                 .unwrap();
             match Frame::decode(&message).unwrap() {
-                Frame::Takes { .. } => {}
+                Frame::Credit { stream: 0, .. } => {}
                 frame => return frame,
             }
         }
+    }
+
+    #[test]
+    fn a_credit_on_stream_0_is_no_streams_credit() {
+        let limits = Limits {
+            window: 8,
+            ..Limits::default()
+        };
+        against(limits, &[open(1), open(3)], |mux, theirs| {
+            let first = accepted(mux);
+            let second = accepted(mux);
+            first.stream.try_send(&[7; 8]).unwrap();
+            second.stream.try_send(&[7; 8]).unwrap();
+            for stream in [1, 3] {
+                assert!(matches!(told(theirs), Frame::Data { stream: at, .. } if at == stream));
+            }
+            let unpacks = Frame::Credit {
+                stream: 0,
+                bytes: u32::MAX,
+            };
+            theirs.out.send(unpacks.encode()).unwrap();
+            // Data after it, so that reading it shows the frame before has been taken.
+            theirs.out.send(data(1, 1).encode()).unwrap();
+            assert_eq!(first.stream.receive(WAIT).unwrap().unwrap(), [7]);
+            for stream in [&first.stream, &second.stream] {
+                assert_eq!(stream.try_send(&[7]), Err(Failure::NoProgress));
+                assert_eq!(stream.window(), 8);
+            }
+        });
     }
 
     #[test]
@@ -4004,9 +4025,6 @@ mod tests {
                 },
                 "ping" => Frame::Ping,
                 "pong" => Frame::Pong,
-                "takes" => Frame::Takes {
-                    codings: u8::try_from(vector["codings"].as_u64().unwrap()).unwrap(),
-                },
                 "packed" => Frame::Packed {
                     stream,
                     body: hex(vector["body"].as_str().unwrap()),

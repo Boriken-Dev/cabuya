@@ -53,12 +53,12 @@ impl Wire {
         (frames, bytes)
     }
 
-    /// The next frame from the other end, past its `takes`, for a peer played by hand.
+    /// The next frame from the other end, past what it says it unpacks, for a peer played by hand.
     fn next(&self) -> Frame {
         loop {
             let message = self.receive(WAIT).unwrap().unwrap();
             match Frame::decode(&message).unwrap() {
-                Frame::Takes { .. } => {}
+                Frame::Credit { stream: 0, .. } => {}
                 frame => return frame,
             }
         }
@@ -160,7 +160,7 @@ fn packed_body(message: &[u8]) -> Vec<u8> {
     saying(message.len(), &compress_to_vec(message, 6))
 }
 
-/// Sends a greeting each way, so that each side has read the other's `takes`, which went before it.
+/// Sends a greeting each way, so that each side has read what the other unpacks, which it said before.
 fn greet<'c>(mux: &Mux<'c, Wire>, side: Side) -> cabuya::mux::Stream<'c, Wire> {
     match side {
         Side::Dialed => {
@@ -249,48 +249,40 @@ fn a_long_message_is_packed_cut_into_parts_and_kept_in_order_with_plain_ones() {
 }
 
 #[test]
-fn a_peer_that_takes_nothing_gets_everything_plain() {
+fn a_peer_that_never_says_it_unpacks_is_sent_everything_plain() {
     let _deadline = common::within(60);
-    let mut deaf = Limits::default();
-    deaf.takes_packed = false;
-    let wires = Wire::pair();
-    both(
-        &wires,
-        Limits::default(),
-        deaf,
-        |mux| {
-            let stream = greet(mux, Side::Dialed);
-            stream.pack_from(Some(0));
-            stream.send(&records(1000)).unwrap();
-            assert_eq!(stream.receive(WAIT).unwrap().unwrap(), b"got it");
-        },
-        |mux| {
-            let stream = greet(mux, Side::Answered);
-            assert_eq!(stream.receive(WAIT).unwrap().unwrap(), records(1000));
-            stream.send(b"got it").unwrap();
-            assert_eq!(stream.receive(WAIT), Ok(None));
-        },
-    );
-    assert!(
-        !wires
-            .0
-            .sent()
-            .iter()
-            .any(|f| matches!(f, Frame::Packed { .. }))
-    );
-    assert!(
-        !wires
-            .1
-            .sent()
-            .iter()
-            .any(|f| matches!(f, Frame::Takes { .. }))
-    );
+    let (ours, theirs) = Wire::pair();
+    theirs.put(&Frame::Open {
+        stream: 1,
+        protocol: "x".to_owned(),
+        metadata: Vec::new(),
+    });
+    // What it gives back is credit for that stream and says nothing of unpacking.
+    theirs.put(&Frame::Credit {
+        stream: 1,
+        bytes: 1,
+    });
+    Mux::run(&ours, Side::Answered, Limits::default(), None, |mux| {
+        let stream = mux.accept(WAIT).unwrap().unwrap().stream;
+        stream.pack_from(Some(0));
+        stream.send(&records(1000)).unwrap();
+        assert_eq!(
+            theirs.next(),
+            Frame::Data {
+                stream: 1,
+                body: records(1000)
+            }
+        );
+    });
 }
 
 #[test]
-fn the_side_that_connected_opens_first_and_says_what_it_takes_after() {
+fn the_side_that_connected_opens_first_and_says_what_it_unpacks_after() {
     let _deadline = common::within(60);
-    let takes = Frame::Takes { codings: 1 };
+    let unpacks = Frame::Credit {
+        stream: 0,
+        bytes: 1,
+    };
     let wires = Wire::pair();
     both(
         &wires,
@@ -306,10 +298,10 @@ fn the_side_that_connected_opens_first_and_says_what_it_takes_after() {
     );
     let (dialed, answered) = (wires.0.sent(), wires.1.sent());
     assert!(matches!(dialed[0], Frame::Open { .. }), "{dialed:?}");
-    assert_eq!(dialed[1], takes);
-    assert_eq!(answered[0], takes);
+    assert_eq!(dialed[1], unpacks);
+    assert_eq!(answered[0], unpacks);
     for sent in [&dialed, &answered] {
-        assert_eq!(sent.iter().filter(|frame| **frame == takes).count(), 1);
+        assert_eq!(sent.iter().filter(|frame| **frame == unpacks).count(), 1);
     }
 
     // One that opens nothing says so after its first answer to anything.
@@ -330,10 +322,10 @@ fn the_side_that_connected_opens_first_and_says_what_it_takes_after() {
     );
     let dialed = wires.0.sent();
     assert!(matches!(dialed[0], Frame::Data { .. }), "{dialed:?}");
-    assert_eq!(dialed[1], takes);
+    assert_eq!(dialed[1], unpacks);
 }
 
-/// Runs the answered side against frames from a peer that says it takes packed messages and opens two streams, then sends
+/// Runs the answered side against frames from a peer that opens two streams, then sends
 /// `first` on stream 1. Stream 1 must break, the peer be told, and stream 3 go on.
 fn breaks_only_its_stream(limits: Limits, first: &[u8]) {
     let (ours, theirs) = Wire::pair();
@@ -475,7 +467,7 @@ fn a_window_of_packed_messages_nobody_reads_stops_the_sender_at_the_window() {
 fn a_packed_message_to_a_side_that_said_nothing_ends_the_link() {
     let _deadline = common::within(60);
     let open = Frame::Open {
-        stream: 1,
+        stream: 2,
         protocol: "x".to_owned(),
         metadata: Vec::new(),
     };
@@ -494,20 +486,9 @@ fn a_packed_message_to_a_side_that_said_nothing_ends_the_link() {
             LinkState::Lost(Failure::Protocol, _)
         ));
     };
-    // A side told to take none.
-    let mut deaf = Limits::default();
-    deaf.takes_packed = false;
+    // A side that connected and has sent nothing yet, so it has not said it unpacks any.
     let (ours, theirs) = Wire::pair();
     theirs.put(&open);
-    theirs.put(&packed(1));
-    Mux::run(&ours, Side::Answered, deaf, None, ends);
-    // A side that connected and has sent nothing yet, so it has not said it takes any.
-    let (ours, theirs) = Wire::pair();
-    let mut theirs_open = open.clone();
-    if let Frame::Open { stream, .. } = &mut theirs_open {
-        *stream = 2;
-    }
-    theirs.put(&theirs_open);
     theirs.put(&packed(2));
     Mux::run(&ours, Side::Dialed, Limits::default(), None, ends);
     assert!(ours.sent().is_empty());
@@ -526,7 +507,7 @@ fn a_call_packs_its_question_and_its_parts_and_bounds_them_unpacked() {
         Limits::default(),
         Limits::default(),
         |mux| {
-            // The first call may leave before the peer's `takes` is read; the greeting waits for it.
+            // The first call may leave before what the peer unpacks is read; the greeting waits for it.
             greet(mux, Side::Dialed);
             let answer = ask(mux, "list/1", b"", &question, packing).unwrap();
             assert_eq!(answer.read_all().unwrap(), [part.clone(), part.clone()]);

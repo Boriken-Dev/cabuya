@@ -44,7 +44,8 @@ function pair() {
     onClose: () => {},
   });
   const bytes = (self) => self.sent.reduce((sum, message) => sum + message.length, 0);
-  const kinds = (self) => self.sent.map((message) => decodeFrame(message).kind);
+  /** Each frame's kind, a credit on stream 0 named for what it says. */
+  const kinds = (self) => self.sent.map(decodeFrame).map((frame) => (frame.kind === 'credit' && frame.stream === 0 ? 'unpacks' : frame.kind));
   return { a, b, dialed: link(a), answered: link(b), bytes, kinds };
 }
 
@@ -121,12 +122,24 @@ test('a message goes plain unless its length and its deflate are shorter than it
   assert.deepEqual(decodeFrame(a.sent.at(-1)).body.subarray(0, 4), Uint8Array.of(64, 0, 0, 0));
 });
 
-test('a peer that takes nothing gets everything plain, and nothing fails', async () => {
-  const { a, stream, incoming, kinds } = await joined({}, { takesPacked: false });
-  stream.packFrom = 1;
-  await stream.send(listing(100));
-  assert.deepEqual(await within(incoming.receive()), listing(100));
-  assert.ok(!kinds(a).includes('packed'));
+test('a peer that never says it unpacks is sent everything plain, and nothing fails', async () => {
+  for (const side of ['answered', 'dialed']) {
+    const { mux, sent, frame } = against({}, side);
+    let stream;
+    if (side === 'answered') {
+      frame({ kind: 'open', stream: 1, protocol: 'x' });
+      stream = await mux.accept();
+    } else {
+      stream = await mux.open('x');
+    }
+    // Credit on the stream itself says nothing about what the peer unpacks.
+    frame({ kind: 'credit', stream: 1, bytes: 1 });
+    stream.packFrom = 1;
+    await within(stream.send(listing(100)));
+    assert.deepEqual(sent.find((item) => item.kind === 'data').body, listing(100), side);
+    assert.ok(!sent.some((item) => item.kind === 'packed'), side);
+    assert.equal(stream.ended, null, side);
+  }
 });
 
 test('a platform without the streams announces nothing and packs nothing', async () => {
@@ -136,27 +149,27 @@ test('a platform without the streams announces nothing and packs nothing', async
       stream.packFrom = 1;
       await stream.send(listing(10));
       await within(incoming.receive());
-      assert.ok(![...kinds(a), ...kinds(b)].some((kind) => kind === 'takes' || kind === 'packed'));
+      assert.ok(![...kinds(a), ...kinds(b)].some((kind) => kind === 'unpacks' || kind === 'packed'));
     });
   });
 });
 
-test('the side that connected opens before it says what it takes', async () => {
+test('the side that connected opens before it says what it unpacks', async () => {
   const { a, b, kinds } = await joined();
-  assert.deepEqual(kinds(a).slice(0, 2), ['open', 'takes']);
-  assert.equal(kinds(b)[0], 'takes');
-  assert.equal(kinds(a).filter((kind) => kind === 'takes').length, 1);
+  assert.deepEqual(kinds(a).slice(0, 2), ['open', 'unpacks']);
+  assert.equal(kinds(b)[0], 'unpacks');
+  assert.equal(kinds(a).filter((kind) => kind === 'unpacks').length, 1);
 
   const quiet = pair();
   const client = createMux(quiet.dialed, { side: 'dialed', limits: { heartbeat: { interval: 5, misses: 100 } } });
   const server = createMux(quiet.answered, { side: 'answered' });
   await settled();
-  assert.ok(!quiet.kinds(quiet.a).includes('takes'), 'a ping is no answer');
+  assert.ok(!quiet.kinds(quiet.a).includes('unpacks'), 'a ping is no answer');
   const opened = await server.open('x');
   await opened.send('hello');
   await within((await within(client.accept())).receive());
   await settled();
-  assert.ok(quiet.kinds(quiet.a).includes('takes'), 'a side that opens none says it with its first answer');
+  assert.ok(quiet.kinds(quiet.a).includes('unpacks'), 'a side that opens none says it with its first answer');
 });
 
 test('a slow packing holds its own stream in order, and no other', async () => {
@@ -340,7 +353,9 @@ test('a message over the receiver limit breaks its stream, also one the peer has
 
 test('a packed frame to a side that said nothing ends the link', async () => {
   const body = packedBody(bytesOf('hello'));
-  for (const { mux, frame } of [against({ takesPacked: false }), against({}, 'dialed')]) {
+  // One that cannot unpack, and one that has not yet said it can.
+  const deaf = await replacing('DecompressionStream', undefined, async () => against());
+  for (const { mux, frame } of [deaf, against({}, 'dialed')]) {
     frame({ kind: 'packed', stream: 1, body });
     assert.equal(mux.linkState().why, 'protocol');
   }

@@ -21,7 +21,7 @@ const _wait = Duration(seconds: 2);
 
 void _record(List<Frame> sent, Uint8List message) {
   final frame = Frame.decode(message)!;
-  if (frame is! TakesFrame) sent.add(frame);
+  if (frame is! CreditFrame || frame.stream != 0) sent.add(frame);
 }
 
 /// Two ends in memory.
@@ -80,8 +80,6 @@ void main() {
           expect((frame as DataFrame).body, _unhex(vector['body'] as String));
         case 'packed':
           expect((frame as PackedFrame).body, _unhex(vector['body'] as String));
-        case 'takes':
-          expect((frame as TakesFrame).codings, vector['codings']);
         case 'credit':
           expect((frame as CreditFrame).bytes, vector['bytes']);
         case 'close':
@@ -366,6 +364,28 @@ void main() {
     expect((await second.receive().timeout(_wait))!.length, 1);
     final told = peer.sent.whereType<CloseFrame>().single;
     expect([told.stream, told.reason], [1, CloseReason.broken]);
+  });
+
+  test('a credit on stream 0 changes no stream\'s credit', () async {
+    final peer = _Against(limits: const MuxLimits(window: 8));
+    peer
+      ..frame(OpenFrame(1, 'x'))
+      ..frame(OpenFrame(3, 'x'));
+    final streams = [
+      (await peer.mux.accept().timeout(_wait))!,
+      (await peer.mux.accept().timeout(_wait))!,
+    ];
+    for (final stream in streams) {
+      expect(stream.trySend(Uint8List(8)), isTrue);
+    }
+    peer.frame(const CreditFrame(0, 0xffffffff));
+    await pumpEventQueue();
+    for (final stream in streams) {
+      expect(stream.trySend(Uint8List(1)), isFalse);
+      expect(stream.window, 8);
+    }
+    expect(peer.mux.ended, isNull);
+    expect(peer.sent.map((frame) => frame.runtimeType), [DataFrame, DataFrame]);
   });
 
   test(
