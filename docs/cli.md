@@ -16,9 +16,27 @@ Every command works in one per-user folder: `--home DIR`, else `CABUYA_HOME`, el
 | `served/` | the keys of the peers that may prove themselves to `serve`, added by `pair` |
 | `dialed/` | the keys of the hosts this user dials, added by `pair --join` |
 | `grants.json` | what each peer may open (`--grants FILE` names another); `serve` reads it on every question and re-checks running streams each second |
-| `hosts.json` | the names of the hosts, with the peer id and the address of the `serve` that answers |
+| `hosts.json` | the names of the hosts, with the peer id, the address of the `serve` that answers, and the hash of its certificate if one was given |
+| `sockets/` | on Unix, the sockets of `pipe://NAME` |
 
 A proof admits a peer and grants nothing: a paired peer opens only what the grants file gives it.
+
+## Addresses
+
+`--listen`, `--join` and `--at` take an address:
+
+| Address | What |
+| --- | --- |
+| `HOST:PORT`, `tcp://HOST:PORT` | a TCP connection |
+| `pipe://NAME` | a named pipe on Windows, a socket in `sockets/` elsewhere; `unix:///PATH` is a socket at a path |
+| `ws://HOST:PORT[/PATH]` | a WebSocket; `wss://` is dialed, through a proxy that has the certificate |
+| `webtransport://HOST:PORT` | WebTransport over QUIC, on UDP |
+| `serial://PORT?baud=115200` | a serial line, dialed only |
+| `stdio://PROGRAM ARGUMENT…` | a program that is started, its standard streams the connection, dialed only |
+
+What proves who is there is the key the pairing kept, whatever carries the link. A `webtransport` listener makes its own certificate and prints `certificate sha256:…`: give that to the joiner as `--certificate`, or the system's roots decide. It makes another at each start and at half its life, so such a host is paired again, or its line in `hosts.json` changed.
+
+Both ends have to be of the same build for now: the length before each message changed its byte order with the addresses.
 
 ## Pairing and serving
 
@@ -36,7 +54,7 @@ cabuya pair --join HOST:7711 --name box --pin 123456
 
 The first prints `paired ID` for the joiner, and the second `paired box ID`. The PIN is for one attempt: a wrong one burns it, and it lasts ten minutes. Without `--pin` the joiner reads one line from standard input. `--grant` grants the paired peer a protocol or `tcp/1:RULE` at once; `cabuya grant PEER TOKEN...` does it later, and `cabuya revoke PEER [TOKEN...]` takes grants away, or with none the peer's record and key, so it cannot connect again. A running stream of a revoked peer ends within a second, saying why.
 
-`serve` holds at most 16 connections that have proved nothing yet, 4 of them from one address; one more ends the one that waited longest. A paired peer may hold 16 links, and all of them together 64; one more is refused. A peer may hold that many because each `connect` and `forward` a person runs makes a link of its own, and so does each `ssh` session through `connect`.
+`serve` holds at most 16 connections that have proved nothing yet, 4 of them from one address (a pipe's client has none, and counts only among the 16); one more ends the one that waited longest. A paired peer may hold 16 links, and all of them together 64; one more is refused. A peer may hold that many because each `connect` and `forward` a person runs makes a link of its own, and so does each `ssh` session through `connect`.
 
 `cabuya pair` alone is the one-shot form: it listens, shows a PIN, pairs one joiner, and exits. Its `--join` side takes `--at ADDRESS` when `serve` listens somewhere else than where the pairing happened.
 

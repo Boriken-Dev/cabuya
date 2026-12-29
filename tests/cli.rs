@@ -12,11 +12,11 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::thread;
 use std::time::Duration;
 
+use cabuya::address::{Address, Opening, open};
 use cabuya::auth::{Proof, Sealed, Trust, prove_out, read_identity};
 use cabuya::forward;
 use cabuya::mux::{Limits, Mux, Side};
-use coqui_transport::frame::LengthPrefix;
-use coqui_transport::{Channel as _, StreamChannelBuilder};
+use coqui_transport::Channel as _;
 
 const PROGRAM: &str = env!("CARGO_BIN_EXE_cabuya");
 const WAIT: Duration = Duration::from_secs(30);
@@ -141,20 +141,34 @@ struct Pair {
     client_id: String,
 }
 
+impl Pair {
+    /// Where it listens, for a plain TCP connection.
+    fn socket(&self) -> &str {
+        self.address.split_once("://").unwrap().1
+    }
+}
+
 fn paired(test: &str, grants: &[&str]) -> Pair {
+    paired_over(test, "127.0.0.1:0", false, grants)
+}
+
+/// The same over the carrier of `listen`; with `certificate` the listener's own is given to the joiner by its hash.
+fn paired_over(test: &str, listen: &str, certificate: bool, grants: &[&str]) -> Pair {
     let remote_home = Dir::new(test, "remote");
     let client_home = Dir::new(test, "client");
-    let mut args = vec!["serve", "--listen", "127.0.0.1:0", "--pair"];
+    let mut args = vec!["serve", "--listen", listen, "--pair"];
     for grant in grants {
         args.extend(["--grant", grant]);
     }
     let remote = Running::start(remote_home.path(), &args);
     let address = remote.line("listening");
+    let hash = certificate.then(|| remote.line("certificate"));
     let pin = remote.line("pin");
-    let joined = cabuya(
-        client_home.path(),
-        &["pair", "--join", &address, "--name", "box", "--pin", &pin],
-    );
+    let mut join = vec!["pair", "--join", &address, "--name", "box", "--pin", &pin];
+    if let Some(hash) = &hash {
+        join.extend(["--certificate", hash]);
+    }
+    let joined = cabuya(client_home.path(), &join);
     assert!(
         joined.status.success(),
         "{}",
@@ -213,6 +227,45 @@ fn connect_carries_standard_input_to_a_granted_target_and_back() {
 
     let id = cabuya(pair.client_home.path(), &["id"]);
     assert!(String::from_utf8_lossy(&id.stdout).starts_with(&pair.client_id));
+}
+
+/// The same words from the pairing to the stream, whatever carries them.
+fn carried_over(test: &str, listen: &str, certificate: bool) {
+    let _deadline = common::within(120);
+    let port = echo_server();
+    let target = format!("127.0.0.1:{port}");
+    let pair = paired_over(test, listen, certificate, &[&format!("tcp/1:{target}")]);
+    let input: Vec<u8> = (0..300_000_u32).map(|n| (n % 251) as u8).collect();
+    let output = connect_with(pair.client_home.path(), &["box", &target], &input);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, input);
+}
+
+#[test]
+fn a_link_over_a_pipe() {
+    let name = format!("cabuya-cli-{}", std::process::id());
+    if cfg!(windows) {
+        carried_over("pipe", &format!("pipe://{name}"), false);
+    } else {
+        // Each home has a folder of sockets of its own, so two of them meet at a path.
+        let folder = Dir::new("pipe", "socket");
+        let at = folder.path().join("cabuya.sock");
+        carried_over("pipe", &format!("unix://{}", at.display()), false);
+    }
+}
+
+#[test]
+fn a_link_over_a_websocket() {
+    carried_over("websocket", "ws://127.0.0.1:0", false);
+}
+
+#[test]
+fn a_link_over_webtransport_to_a_certificate_known_by_its_hash() {
+    carried_over("webtransport", "webtransport://127.0.0.1:0", true);
 }
 
 #[test]
@@ -350,12 +403,8 @@ fn serve_takes_a_message_longer_than_one_mux_frame() {
         .responders(Trust::pinned([host]))
         .build()
         .unwrap();
-    let channel = StreamChannelBuilder::new()
-        .codec(LengthPrefix::u32_le())
-        .max_message(1 << 20)
-        .stream(TcpStream::connect(&pair.address).unwrap())
-        .build()
-        .unwrap();
+    let address = Address::parse(&pair.address).unwrap();
+    let channel = open(&address, &Opening::default()).unwrap();
     let limit = proof
         .method()
         .record_length(Limits::default().largest_frame());
@@ -460,17 +509,26 @@ fn pair_waits_for_one_joiner_grants_it_and_ends() {
 
 #[test]
 fn connections_that_prove_nothing_keep_no_paired_peer_out() {
+    crowded("seats", "tcp://127.0.0.1:0");
+}
+
+#[test]
+fn callers_that_say_nothing_to_a_websocket_keep_no_paired_peer_out() {
+    crowded("silent", "ws://127.0.0.1:0");
+}
+
+fn crowded(test: &str, listen: &str) {
     let _deadline = common::within(120);
     let port = echo_server();
     let target = format!("127.0.0.1:{port}");
-    let pair = paired("seats", &[&format!("tcp/1:{target}")]);
+    let pair = paired_over(test, listen, false, &[&format!("tcp/1:{target}")]);
 
     let mut waiting: Vec<_> = (0..5)
-        .map(|_| TcpStream::connect(&pair.address).unwrap())
+        .map(|_| TcpStream::connect(pair.socket()).unwrap())
         .collect();
-    // The fifth took the seat of the first, long before the time a proof may take.
+    // The fifth took the seat of the first, long before the time a proof or a handshake may take.
     waiting[0]
-        .set_read_timeout(Some(Duration::from_secs(10)))
+        .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
     match waiting[0].read(&mut [0; 1]) {
         Ok(0) => {}

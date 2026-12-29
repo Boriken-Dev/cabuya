@@ -41,7 +41,7 @@ stdio = ["address", "coqui-transport/process"]
 address = ["dep:guamo", "dep:coqui-builder", "coqui-builder/derive"]
 web = ["dep:coqui-transport-web", "dep:coqui-peer-tls", "dep:coqui-peer", "dep:rustls", "dep:url"]
 # The `cabuya` program: pairing, serving, connecting and forwarding from a command line.
-cli = ["sealed", "forward", "places", "dep:clap"]
+cli = ["sealed", "forward", "places", "tcp", "pipe", "websocket", "webtransport", "serial", "stdio", "dep:clap"]
 
 [dependencies]
 coqui-transport = { git = "https://github.com/Boriken-Dev/coqui-transport", rev = "c8b3829786393f89f34b892d223a394d9af1e7d1", default-features = false }

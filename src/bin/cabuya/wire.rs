@@ -1,14 +1,15 @@
-//! The link's transport: a framed TCP connection, and dialing a paired host over it.
+//! Where peers are: the addresses a person types, and dialing a paired host at one.
 
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use cabuya::auth::{Identity, Method, Proof, Sealed, Trust, prove_out};
+use cabuya::address::{
+    Address, AddressError, Carrier, Carriers, Connected, Opening, Proving, connect,
+};
+use cabuya::auth::{Identity, Method, Proof, Trust};
 use cabuya::mux::Limits;
-use coqui_peer::PeerId;
-use coqui_transport::frame::LengthPrefix;
-use coqui_transport::tcp::Connector;
-use coqui_transport::{StreamChannel, StreamChannelBuilder};
+
+use crate::home::Host;
 
 /// The channel's limit once a peer is proven: the record of the longest frame this program's mux sends.
 pub fn session_message(method: Method) -> usize {
@@ -17,59 +18,42 @@ pub fn session_message(method: Method) -> usize {
 
 /// How long a proof or a pairing may take.
 pub const PROOF_WITHIN: Duration = Duration::from_secs(15);
-/// How long a connection may take to open.
-pub const CONNECT_WITHIN: Duration = Duration::from_secs(10);
 
-/// A channel of length-prefixed messages over `stream`, which both ends build the same way.
-pub fn channel(stream: TcpStream) -> Result<StreamChannel, String> {
-    StreamChannelBuilder::new()
-        .codec(LengthPrefix::u32_le())
-        .max_message(1 << 20)
-        .stream(stream)
-        .build()
-        .map_err(|error| format!("the connection could not be used: {error:?}"))
+/// Reads an address. `HOST:PORT` without a scheme is TCP.
+pub fn address(text: &str) -> Result<Address, String> {
+    let read = if text.contains("://") {
+        Address::parse(text)
+    } else {
+        Address::parse(&format!("tcp://{text}"))
+    };
+    read.map_err(|error: AddressError| format!("an address could not be read: {error}"))
 }
 
-/// Opens a connection to `address`, a `HOST:PORT` that may name a host.
-pub fn open(address: &str) -> Result<TcpStream, String> {
-    let addresses: Vec<SocketAddr> = address
-        .to_socket_addrs()
-        .map_err(|error| format!("cannot resolve {address}: {error}"))?
-        .collect();
-    Connector::new(addresses)
-        .connect(CONNECT_WITHIN)
-        .map_err(|error| format!("cannot connect to {address}: {error}"))
+/// The folder a `pipe://NAME` is in on Unix, one of this user's own.
+pub fn sockets(home: &Path) -> Option<PathBuf> {
+    cfg!(unix).then(|| home.join("sockets"))
 }
 
-/// A connection that has proved `peer` to this side, as `identity`.
-pub fn prove_peer(
-    address: &str,
-    identity: &Identity,
-    peer: PeerId,
-) -> Result<(StreamChannel, cabuya::auth::Session), String> {
-    let channel = channel(open(address)?)?;
+/// How an address is opened that this user typed or kept: a device or a program in it is their own choice.
+pub fn opening(home: &Path, certificate: Option<&str>) -> Result<Opening, String> {
+    let mut opening = Opening::default();
+    opening.carriers = Carriers::of(Carrier::ALL);
+    opening.sockets = sockets(home);
+    if let Some(hash) = certificate {
+        opening.trust.pin(hash).map_err(|error| error.to_string())?;
+    }
+    Ok(opening)
+}
+
+/// A connection to `host` that has proved its key to this side, as `identity`.
+pub fn prove_peer(home: &Path, host: &Host, identity: &Identity) -> Result<Connected, String> {
+    let at = address(&host.address)?;
     let proof = Proof::builder(identity.clone())
-        .responders(Trust::pinned([peer]))
+        .responders(Trust::pinned([host.peer]))
         .build()
         .map_err(|error| error.to_string())?;
-    match prove_out(
-        &proof,
-        &channel,
-        PROOF_WITHIN,
-        session_message(proof.method()),
-    ) {
-        Ok(done) => Ok((channel, done.session)),
-        Err(error) => {
-            coqui_transport::Channel::close(&channel);
-            Err(format!("{address} did not prove the paired key: {error}"))
-        }
-    }
-}
-
-/// `channel` under `session`, the form a link runs over.
-pub fn sealed<'a>(
-    channel: &'a StreamChannel,
-    session: cabuya::auth::Session,
-) -> Sealed<'a, StreamChannel> {
-    Sealed::new(channel, session)
+    let mut proving = Proving::new(session_message(proof.method()));
+    proving.within = PROOF_WITHIN;
+    let opening = opening(home, host.certificate.as_deref())?;
+    connect(&at, &opening, &proof, &proving).map_err(|error| format!("{at}: {error}"))
 }

@@ -84,7 +84,7 @@ enum Command {
 
 #[derive(Args, Debug)]
 struct PairArgs {
-    /// Pair with the `cabuya pair` or `cabuya serve --pair` listening at this address.
+    /// Pair with the `cabuya pair` or `cabuya serve --pair` listening at this address, `HOST:PORT` or one such as `pipe://NAME`.
     #[arg(long, value_name = "ADDRESS")]
     join: Option<String>,
     /// With `--join`: the name this host is kept under.
@@ -93,10 +93,14 @@ struct PairArgs {
     /// With `--join`: where `cabuya serve` listens, when not at the address paired at.
     #[arg(long, value_name = "ADDRESS", requires = "join")]
     at: Option<String>,
+    /// With `--join`: the hash of the certificate a `wss` or `webtransport` listener presents, `sha256:` and 64 hex digits, as it
+    /// prints it. Without it the system's roots decide.
+    #[arg(long, value_name = "HASH", requires = "join")]
+    certificate: Option<String>,
     /// With `--join`: the PIN. Without it one line is read from standard input, so it is not left in an argument.
     #[arg(long, requires = "join")]
     pin: Option<String>,
-    /// The address to listen on for a joiner.
+    /// The address to listen on for a joiner, `HOST:PORT` or one such as `pipe://NAME`.
     #[arg(long, value_name = "ADDRESS", default_value = serve::PAIR_ADDRESS, conflicts_with = "join")]
     listen: String,
     /// Each protocol or `tcp/1:RULE` the paired peer is granted at once.
@@ -106,7 +110,7 @@ struct PairArgs {
 
 #[derive(Args, Debug)]
 struct ServeArgs {
-    /// The address to listen on.
+    /// The address to listen on, `HOST:PORT` or one such as `pipe://NAME`, `ws://HOST:PORT` or `webtransport://HOST:PORT`.
     #[arg(long, value_name = "ADDRESS", default_value = serve::SERVE_ADDRESS)]
     listen: String,
     /// Also take a pairing on this listener, with a PIN shown at start.

@@ -38,7 +38,7 @@ cargo add cabuya --git https://github.com/Boriken-Dev/cabuya
 | `forward` | `forward`, with `socket2` and `coqui-net-acl` | no |
 | `places` | `places`, with `coqui-builder` | no |
 | `tcp`, `pipe`, `websocket`, `webtransport`, `serial`, `stdio` | `address`, over that carrier: channels to and from an address | no |
-| `cli` | the `cabuya` program (`sealed`, `forward`, `places` and `clap`) | no |
+| `cli` | the `cabuya` program (`sealed`, `forward`, `places`, every carrier and `clap`) | no |
 | `pack` | messages packed with raw deflate, with `miniz_oxide` | no |
 
 Without a feature the crate needs only `coqui-transport` and `serde_json`: a streams-only user carries no cryptography. A carrier brings
@@ -85,7 +85,7 @@ std::thread::scope(|scope| {
 
 ## The `cabuya` program
 
-With the `cli` feature the crate builds `cabuya`: `pair` by PIN, `serve` a link under a grants file, `connect` one stream to standard input and output (an `ssh` `ProxyCommand`), and `forward` local ports to targets the host reaches. See [the program](https://boriken-dev.github.io/cabuya/cli/).
+With the `cli` feature the crate builds `cabuya`: `pair` by PIN, `serve` a link under a grants file, `connect` one stream to standard input and output (an `ssh` `ProxyCommand`), and `forward` local ports to targets the host reaches. It listens and dials over TCP, a pipe, a WebSocket or WebTransport, by address. See [the program](https://boriken-dev.github.io/cabuya/cli/).
 
 ```sh
 cabuya serve --pair --grant tcp/1:127.0.0.1:22      # on the machine to reach: prints a PIN

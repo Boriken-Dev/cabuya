@@ -1,10 +1,12 @@
 //! `serve` and the listening side of `pair`: accept connections, take a pairing or a proof from each, and serve the link of a proven
 //! peer what its record grants.
 
-use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::net::IpAddr;
+use std::path::Path;
 use std::thread;
 use std::time::{Duration, SystemTime};
 
+use cabuya::address::{Arrival, Listener, Listening, Told};
 use cabuya::auth::{Identity, Proof, Sealed, Trust};
 use cabuya::link::{self, Host, Options, Services};
 use cabuya::mux::Side;
@@ -13,16 +15,18 @@ use cabuya::peers::{Event, Events, FilePeers, PeerRecord, PeerStore as _};
 use cabuya::places::{Holder, Lobby, PlaceLimits, Places, Seat, SeatLimits};
 use coqui_peer::pair::PairingDesk;
 use coqui_peer::{PeerId, TrustStore};
-use coqui_transport::Channel as _;
+use coqui_transport::{Channel as _, Failure};
 
 use crate::grants;
 use crate::home::Home;
 use crate::wire;
 
 /// Where `serve` listens when it is not told.
-pub const SERVE_ADDRESS: &str = "0.0.0.0:7711";
+pub const SERVE_ADDRESS: &str = "tcp://0.0.0.0:7711";
 /// Where `pair` listens when it is not told.
-pub const PAIR_ADDRESS: &str = "0.0.0.0:7710";
+pub const PAIR_ADDRESS: &str = "tcp://0.0.0.0:7710";
+/// How long one look for a connection waits.
+const LOOK: Duration = Duration::from_millis(500);
 
 /// Writes what happens on a link to standard error: kinds and peer ids, never a message.
 struct Log;
@@ -34,33 +38,30 @@ impl Events for Log {
 }
 
 /// What a listener holds that every connection shares.
-struct Listening<'a> {
+struct Shared<'a> {
     identity: &'a Identity,
     served: &'a TrustStore,
     grants: &'a FilePeers,
     desk: &'a PairingDesk,
     pairing: bool,
     on_pairing: &'a [String],
-    places: Places<PeerId, IpAddr>,
+    places: Places<PeerId, Source>,
+}
+
+/// Where a connection came from, as the limits count it: a pipe's client has no address, so each is a source of its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Source {
+    From(IpAddr),
+    Unknown(u64),
 }
 
 /// The links `serve` holds. A person's `connect` and `forward` each make one, and `ssh` one for each session through `connect`, so a
 /// peer may have more than a program that keeps a single link would need.
-fn places() -> Places<PeerId, IpAddr> {
+fn places() -> Places<PeerId, Source> {
     let mut limits = PlaceLimits::default();
     limits.of_a_peer = 16;
     limits.total = 64;
     Places::new(limits)
-}
-
-/// What ends `connection` from elsewhere, without waiting.
-fn ending(connection: &TcpStream) -> Result<impl FnOnce() + Send + use<>, String> {
-    let other = connection
-        .try_clone()
-        .map_err(|error| format!("a connection could not be used: {error}"))?;
-    Ok(move || {
-        let _ = other.shutdown(Shutdown::Both);
-    })
 }
 
 /// The services a peer may open, each decided against its record.
@@ -82,12 +83,13 @@ fn show_pin(desk: &PairingDesk) -> Result<(), String> {
     Ok(())
 }
 
-fn announce(listener: &TcpListener, identity: &Identity) -> Result<(), String> {
-    let address = listener.local_addr().map_err(|error| error.to_string())?;
-    println!("listening {address}");
+fn announce(listener: &Listener, identity: &Identity) {
+    println!("listening {}", listener.address());
+    if let Some(hash) = listener.certificate_hash() {
+        println!("certificate {hash}");
+    }
     println!("peer {}", identity.peer_id());
     flush();
-    Ok(())
 }
 
 fn flush() {
@@ -95,11 +97,17 @@ fn flush() {
     let _ = std::io::stdout().flush();
 }
 
-fn bind(address: &str) -> Result<TcpListener, String> {
-    let address: SocketAddr = address
-        .parse()
-        .map_err(|_| format!("{address} is not an address and port"))?;
-    TcpListener::bind(address).map_err(|error| format!("cannot listen on {address}: {error}"))
+/// Listens on `text`, where a page of a browser may not connect. What the listener lets go goes to standard error.
+fn bind(home: &Path, text: &str) -> Result<Listener, String> {
+    let address = wire::address(text)?;
+    let mut listening = Listening::default();
+    listening.sockets = wire::sockets(home);
+    if let Some(folder) = &listening.sockets {
+        std::fs::create_dir_all(folder)
+            .map_err(|error| format!("the folder of sockets could not be made: {error}"))?;
+    }
+    listening.told = Told::new(|event| eprintln!("cabuya: {event:?}"));
+    Listener::bind(&address, &listening).map_err(|error| format!("{address}: {error}"))
 }
 
 /// Records what a pairing grants the peer it admitted.
@@ -112,57 +120,58 @@ fn grant_paired(grants: &FilePeers, peer: PeerId, tokens: &[String]) -> Result<(
 
 /// Answers one connection, which holds `seat` until its peer is proven; the link of a proven peer runs here until it ends.
 fn handle(
-    connection: TcpStream,
-    source: SocketAddr,
-    seat: Option<Seat<IpAddr>>,
+    arrival: Arrival,
+    source: Source,
+    seat: Option<Seat<Source>>,
     proof: &Proof,
-    listening: &Listening<'_>,
+    shared: &Shared<'_>,
 ) -> Outcome {
-    let end = match ending(&connection) {
-        Ok(end) => end,
-        Err(why) => return Outcome::Failed(why),
-    };
-    let channel = match wire::channel(connection) {
+    let (from, ender) = (arrival.source(), arrival.ender());
+    let channel = match arrival.open() {
         Ok(channel) => channel,
-        Err(why) => return Outcome::Failed(why),
+        Err(Failure::Cancelled) => {
+            return Outcome::Failed("a connection gave its seat to a later one".to_owned());
+        }
+        Err(why) => return Outcome::Failed(format!("a connection was not opened: {why}")),
     };
-    let host = listening.pairing.then_some(PairingHost {
-        identity: listening.identity,
-        store: listening.served,
-        desk: listening.desk,
+    let channel = &channel;
+    let host = shared.pairing.then_some(PairingHost {
+        identity: shared.identity,
+        store: shared.served,
+        desk: shared.desk,
     });
     let outcome = match pairing::answer(
-        &channel,
+        channel,
         proof,
         wire::session_message(proof.method()),
         host,
-        Some(source),
+        from,
         wire::PROOF_WITHIN,
     ) {
         Ok(Answered::Paired(paired)) => {
             let peer = paired.peer.id();
-            match grant_paired(listening.grants, peer, listening.on_pairing) {
+            match grant_paired(shared.grants, peer, shared.on_pairing) {
                 Ok(()) => Outcome::Paired(peer),
                 Err(why) => Outcome::Failed(why),
             }
         }
         Ok(Answered::Proven(done)) => {
-            let (peer, accepted) = (done.peer, listening.served);
+            let (peer, accepted) = (done.peer, shared.served);
             drop(seat);
             // Only a peer that was paired is proven here, so none is a stranger.
             let holder = Holder {
                 peer,
                 known: true,
-                source: source.ip(),
+                source,
             };
-            let Some(_place) = listening.places.enter(holder, end) else {
+            let Some(_place) = shared.places.enter(holder, move || ender.end()) else {
                 channel.close();
                 return Outcome::Failed(format!("{peer} was refused: too many links are open"));
             };
             let sealed =
-                Sealed::new(&channel, done.session).with_check(move || accepted.is_accepted(&peer));
+                Sealed::new(channel, done.session).with_check(move || accepted.is_accepted(&peer));
             let host = Host {
-                store: listening.grants,
+                store: shared.grants,
                 services: &services(),
                 events: &Log,
             };
@@ -215,13 +224,13 @@ pub fn serve(
         .initiators(Trust::Store(served.clone()))
         .build()
         .map_err(|error| error.to_string())?;
-    let listener = bind(listen)?;
-    announce(&listener, &identity)?;
+    let listener = bind(home.dir(), listen)?;
+    announce(&listener, &identity);
     if pair {
         show_pin(&desk)?;
         flush();
     }
-    let listening = Listening {
+    let shared = Shared {
         identity: &identity,
         served: &served,
         grants: &grants,
@@ -232,17 +241,23 @@ pub fn serve(
     };
     let lobby = Lobby::new(SeatLimits::default());
     thread::scope(|scope| {
+        let mut sources = Sources::default();
         loop {
-            let Ok((connection, source)) = listener.accept() else {
-                continue;
+            let arrival = match listener.accept(LOOK) {
+                Ok(Some(arrival)) => arrival,
+                Ok(None) => continue,
+                Err(error) => {
+                    // The links that run go on until they end, which the scope waits for.
+                    eprintln!("cabuya: no more connections are taken");
+                    return Err(format!("{}: {error}", listener.address()));
+                }
             };
-            let Ok(end) = ending(&connection) else {
-                continue;
-            };
-            let seat = lobby.enter(lobby.limits().source(source.ip()), end);
-            let (proof, listening) = (&proof, &listening);
+            let source = sources.of(&arrival, lobby.limits());
+            let ender = arrival.ender();
+            let seat = lobby.enter(source.clone(), move || ender.end());
+            let (proof, shared) = (&proof, &shared);
             scope.spawn(
-                move || match handle(connection, source, Some(seat), proof, listening) {
+                move || match handle(arrival, source, Some(seat), proof, shared) {
                     Outcome::Paired(peer) => {
                         println!("paired {peer}");
                         flush();
@@ -257,6 +272,24 @@ pub fn serve(
             );
         }
     })
+}
+
+/// Tells where each connection came from.
+#[derive(Default)]
+struct Sources {
+    unknown: u64,
+}
+
+impl Sources {
+    fn of(&mut self, arrival: &Arrival, limits: &SeatLimits) -> Source {
+        match arrival.source() {
+            Some(address) => Source::From(limits.source(address.ip())),
+            None => {
+                self.unknown += 1;
+                Source::Unknown(self.unknown)
+            }
+        }
+    }
 }
 
 /// `cabuya pair`: shows a PIN and waits for one peer to pair with it, then ends.
@@ -276,11 +309,11 @@ pub fn pair(
         .initiators(Trust::pinned(Vec::<PeerId>::new()))
         .build()
         .map_err(|error| error.to_string())?;
-    let listener = bind(listen)?;
-    announce(&listener, &identity)?;
+    let listener = bind(home.dir(), listen)?;
+    announce(&listener, &identity);
     show_pin(&desk)?;
     flush();
-    let listening = Listening {
+    let shared = Shared {
         identity: &identity,
         served: &served,
         grants: &grants,
@@ -289,11 +322,16 @@ pub fn pair(
         on_pairing,
         places: places(),
     };
+    let mut sources = Sources::default();
     loop {
-        let Ok((connection, source)) = listener.accept() else {
+        let Some(arrival) = listener
+            .accept(LOOK)
+            .map_err(|error| format!("{}: {error}", listener.address()))?
+        else {
             continue;
         };
-        match handle(connection, source, None, &proof, &listening) {
+        let source = sources.of(&arrival, &SeatLimits::default());
+        match handle(arrival, source, None, &proof, &shared) {
             Outcome::Paired(peer) => {
                 println!("paired {peer}");
                 flush();

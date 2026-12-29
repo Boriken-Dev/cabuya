@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use cabuya::forward::{self, Target};
 use cabuya::mux::{Limits, LinkState, Mux, Stream, StreamEnd};
-use coqui_transport::{Channel, Failure, StreamChannel};
+use coqui_transport::{Channel, Failure};
 
 use crate::home::{Home, Host};
 use crate::wire;
@@ -33,11 +33,12 @@ fn linked<R>(
     home: &Home,
     method: Option<cabuya::auth::Method>,
     host: &Host,
-    body: impl FnOnce(&Mux<'_, cabuya::auth::Sealed<'_, StreamChannel>>) -> R,
+    body: impl FnOnce(&Mux<'_, cabuya::auth::Sealed<'_, Box<dyn Channel>>>) -> R,
 ) -> Result<R, String> {
     let identity = home.identity(method)?;
-    let (channel, session) = wire::prove_peer(&host.address, &identity, host.peer)?;
-    let sealed = wire::sealed(&channel, session);
+    let connected = wire::prove_peer(home.dir(), host, &identity)?;
+    let channel = connected.channel;
+    let sealed = cabuya::auth::Sealed::new(&channel, connected.session);
     let result = Mux::run(
         &sealed,
         cabuya::mux::Side::Dialed,

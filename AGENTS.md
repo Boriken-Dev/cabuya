@@ -14,7 +14,7 @@ Header-file-style reference for the `cabuya` crate: every public item with its s
 | `serial` | `address` over a serial line; `coqui-transport-serial` | no |
 | `stdio` | `address` over a started program's standard streams; `coqui-transport/process` | no |
 | `address`, `web` | nothing alone: what the carriers above share (`guamo`, `coqui-builder` with its derive) | no |
-| `cli` | the `cabuya` program (`sealed`, `forward`, `places`, `clap`); no library item | no |
+| `cli` | the `cabuya` program (`sealed`, `forward`, `places`, every carrier, `clap`); no library item | no |
 | `pack` | messages packed with raw deflate: without it `pack_from` does nothing and it never says it unpacks; `miniz_oxide` | no |
 
 MSRV Rust 1.89. Version `0.0.0-alpha.0`, not published. A default build depends on `coqui-transport` (by revision, no default features; its `Channel` and `Failure` are what every link and stream is generic over) and `serde_json`. Nothing is re-exported at the root but `Error`; the public modules are `ask`, `mux`, `link` and `peers`, with `auth` and `pairing` under `sealed`, `forward` under `forward`, `places` under `places` and `address` under any carrier. No `unsafe` code.

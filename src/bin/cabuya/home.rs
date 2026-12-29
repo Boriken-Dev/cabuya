@@ -19,6 +19,8 @@ pub struct Home {
 pub struct Host {
     pub peer: PeerId,
     pub address: String,
+    /// The hash of the certificate it presents, where the address has TLS and the system's roots do not vouch for it.
+    pub certificate: Option<String>,
 }
 
 impl Home {
@@ -29,6 +31,11 @@ impl Home {
             None => from_environment()?,
         };
         Ok(Self { dir })
+    }
+
+    /// The folder.
+    pub fn dir(&self) -> &std::path::Path {
+        &self.dir
     }
 
     /// The identity, created with `method` (or the default one) when there is none. A key of another method than the one named is
@@ -96,7 +103,13 @@ impl Home {
                 let address = field("address")
                     .ok_or_else(|| format!("host {name} has no address"))?
                     .to_owned();
-                Ok((name.clone(), Host { peer, address }))
+                let certificate = field("certificate").map(str::to_owned);
+                let host = Host {
+                    peer,
+                    address,
+                    certificate,
+                };
+                Ok((name.clone(), host))
             })
             .collect()
     }
@@ -122,10 +135,11 @@ impl Home {
         let entries: serde_json::Map<String, Value> = hosts
             .iter()
             .map(|(name, host)| {
-                (
-                    name.clone(),
-                    json!({"peer": host.peer.to_string(), "address": host.address}),
-                )
+                let mut entry = json!({"peer": host.peer.to_string(), "address": host.address});
+                if let Some(certificate) = &host.certificate {
+                    entry["certificate"] = json!(certificate);
+                }
+                (name.clone(), entry)
             })
             .collect();
         let text = serde_json::to_string_pretty(&json!({ "hosts": entries }))

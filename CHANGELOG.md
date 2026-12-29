@@ -22,6 +22,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- The `cabuya` program takes an address wherever it took `HOST:PORT`, which still means TCP: `tcp`, `pipe`, `ws`, `webtransport`, and to dial also `wss`, `serial` and `stdio`. `pair --join --certificate HASH` pins a listener's certificate. `listening` prints the whole address, `tcp://127.0.0.1:7711`.
+- The length before each message of the program's link is big-endian, as `address` has it. It was little-endian, so both ends have to be of the same build. The frames inside a link are as they were.
+- `cabuya serve` waits when it runs out of descriptors, and ends with the reason when its listener fails. It tried again without a pause.
 - `cabuya serve` holds at most 16 connections that proved nothing, 4 of them from one address, and 64 links, 16 of them of one peer. It took any number of either.
 - A `finish` in the middle of a message, after a `more` and before its `data`, breaks the stream (Rust, Dart and JavaScript), so a message that will never be completed is not followed by a clean end. No frame changes.
 - `LinkStream::life` answers `Gone` for an open stream whose `Mux` has stopped, since nothing further can reach it.
