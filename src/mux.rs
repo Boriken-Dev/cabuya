@@ -513,6 +513,8 @@ struct Waiting {
 
 struct State {
     streams: HashMap<u32, StreamState>,
+    /// When the last stream held here went, or the mux began.
+    unused_since: Instant,
     pending: VecDeque<Waiting>,
     next_stream: u32,
     /// The highest id the peer has used: ids only go up, so a stream that has ended cannot be opened again.
@@ -533,6 +535,16 @@ struct State {
     /// The tasks waiting for a stream to accept. All of them are woken for each, and those that find none come back here.
     acceptors: Vec<(Acceptor, Waker)>,
     next_acceptor: u64,
+}
+
+impl State {
+    fn remove(&mut self, stream: u32) -> Option<StreamState> {
+        let gone = self.streams.remove(&stream);
+        if gone.is_some() && self.streams.is_empty() {
+            self.unused_since = Instant::now();
+        }
+        gone
+    }
 }
 
 /// Whose waker waits in [`State::acceptors`].
@@ -710,6 +722,26 @@ impl<C: Channel> core::fmt::Debug for Mux<'_, C> {
     }
 }
 
+/// Whether a link is used: it is while a stream of either side is held here. See [`Mux::usage`].
+#[derive(Clone)]
+pub struct Usage(Arc<Shared>);
+
+impl core::fmt::Debug for Usage {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "Usage({:?})", self.unused_since())
+    }
+}
+
+impl Usage {
+    /// Since when no stream is held, or `None` while one is. A stream the peer has ended counts until its handler lets it go,
+    /// and one that nothing accepted yet counts too.
+    #[must_use]
+    pub fn unused_since(&self) -> Option<Instant> {
+        let state = self.0.lock();
+        state.streams.is_empty().then_some(state.unused_since)
+    }
+}
+
 /// A stream the peer opened, which is not served until the host says so. See [`Mux::accept`].
 #[non_exhaustive]
 pub struct Incoming<'c, C: Channel> {
@@ -732,6 +764,7 @@ fn shared(side: Side, limits: Limits) -> Arc<Shared> {
     Arc::new(Shared {
         state: Mutex::new(State {
             streams: HashMap::new(),
+            unused_since: Instant::now(),
             pending: VecDeque::new(),
             next_stream: if side == Side::Dialed { 1 } else { 2 },
             peer_stream: 0,
@@ -908,7 +941,7 @@ impl<'c, C: Channel> Mux<'c, C> {
             self.shared
                 .note_over_limit(self.hold.channel(), open.len(), failure);
             // The peer never heard of it, so it must not count against the limits here. Its id is not reused, and ids may skip.
-            self.shared.lock().streams.remove(&stream);
+            self.shared.lock().remove(stream);
             return Err(failure);
         }
         self.shared.tell(self.hold.channel());
@@ -1012,6 +1045,12 @@ impl<'c, C: Channel> Mux<'c, C> {
     #[must_use]
     pub fn frame_over_limit(&self) -> Option<Error> {
         self.shared.frame_over_limit()
+    }
+
+    /// What tells whether this link is used, for a holder that outlives the borrow of the mux, on any thread.
+    #[must_use]
+    pub fn usage(&self) -> Usage {
+        Usage(Arc::clone(&self.shared))
     }
 
     /// Whether the link is up, and if not since when.
@@ -1870,7 +1909,7 @@ impl<C: Channel> Stream<'_, C> {
     }
 
     fn remove(&self) -> bool {
-        let entry = self.shared.lock().streams.remove(&self.id);
+        let entry = self.shared.lock().remove(self.id);
         self.shared.notify_all();
         let Some(entry) = entry else { return false };
         if let Some(signal) = entry.end_signal {
@@ -2185,6 +2224,36 @@ mod tests {
     }
 
     const WAIT: Option<Duration> = Some(Duration::from_secs(5));
+
+    #[test]
+    fn a_link_is_unused_while_neither_side_holds_a_stream_of_it() {
+        let began = Instant::now();
+        both(
+            Limits::default(),
+            |mux| {
+                let usage = mux.usage();
+                let first = usage.unused_since().unwrap();
+                assert!(first >= began);
+                let stream = mux.open("echo/1").unwrap();
+                assert!(usage.unused_since().is_none());
+                assert_eq!(stream.receive(WAIT), Ok(Some(b"held".to_vec())));
+                let before = Instant::now();
+                drop(stream);
+                assert!(usage.unused_since().unwrap() >= before);
+            },
+            |mux| {
+                let usage = mux.usage();
+                let incoming = accepted(mux);
+                assert!(usage.unused_since().is_none());
+                incoming.stream.send(b"held").unwrap();
+                assert!(incoming.stream.end_signal().wait(WAIT));
+                // The peer ended it, and it is still in the hands of whoever serves it.
+                assert!(usage.unused_since().is_none());
+                drop(incoming);
+                assert!(usage.unused_since().is_some());
+            },
+        );
+    }
 
     /// Runs both ends at once.
     fn both(

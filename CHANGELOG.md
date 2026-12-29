@@ -22,12 +22,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- `cabuya serve` holds at most 16 connections that proved nothing, 4 of them from one address, and 64 links, 16 of them of one peer. It took any number of either.
 - A `finish` in the middle of a message, after a `more` and before its `data`, breaks the stream (Rust, Dart and JavaScript), so a message that will never be completed is not followed by a clean end. No frame changes.
 - `LinkStream::life` answers `Gone` for an open stream whose `Mux` has stopped, since nothing further can reach it.
 - Dart and JavaScript stop sending the parts of a message once its stream has ended.
 
 ### Added
 
+- `places`, behind the feature `places`: a `Lobby` of seats for connections that proved nothing yet, few for one source, where a newcomer takes the seat of one that waited, and `Places` for the links of proven peers, counted for all, for one peer, and for peers the host does not know. With `PlaceLimits::idle` a link that stands unused gives way or ends. A newcomer that is refused ends no link.
+- `mux::Mux::usage` and `mux::Usage`: since when a link holds no stream.
 - `mux::Limits::largest_frame()`, the longest frame a mux sends (`max_frame` and its 5 bytes of header), in JavaScript `largestFrame(limits)` and in Dart `MuxLimits.largestFrame`: what the channel under a mux has to take. Over a sealed channel the session's limit is `Method::record_length` of it.
 - `Error::FrameOverLimit { frame, limit }`, answered by `Mux::frame_over_limit`, `Stream::frame_over_limit` and `LinkStream::frame_over_limit` after a send that answered `Failure::Protocol` because the frame is over the limit the channel reports. `Sealed`, `link::Prefilled` and `Stream` now report their limits through `Channel::capabilities`.
 - A long message may cross a link packed, as its length and then raw deflate, by one new frame, `packed`, to a peer that said with a `credit` on stream 0 that it unpacks (`docs/link.md`, "Packed messages"): in Rust behind the feature `pack`, and in JavaScript and Dart. A stream asks for it (`Stream::pack_from`, `LinkStream::pack_from`, `stream.packFrom`, `MuxStream.packFrom`), and a call with `ask::Limits::pack_from` or the `packFrom` option. Off until asked. `Frame` gains `Packed`, and Dart's sealed `Frame` gains `PackedFrame`, which an exhaustive `switch` has to name. A peer that does not know packed messages ignores that `credit` and is sent none.

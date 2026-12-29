@@ -6,10 +6,11 @@ Header-file-style reference for the `cabuya` crate: every public item with its s
 | --- | --- | --- |
 | `sealed` | `auth` and `pairing`; `coqui-peer`, `coqui-peer-noise` and `coqui-peer-webcrypto` (each with `pin`), `coqui-builder` | no |
 | `forward` | `forward`; `socket2`, `coqui-net-acl` | no |
-| `cli` | the `cabuya` program (`sealed`, `forward`, `clap`); no library item | no |
+| `places` | `places`; `coqui-builder` with its derive (`syn`, `quote`) | no |
+| `cli` | the `cabuya` program (`sealed`, `forward`, `places`, `clap`); no library item | no |
 | `pack` | messages packed with raw deflate: without it `pack_from` does nothing and it never says it unpacks; `miniz_oxide` | no |
 
-MSRV Rust 1.89. Version `0.0.0-alpha.0`, not published. A default build depends on `coqui-transport` (by revision, no default features; its `Channel` and `Failure` are what every link and stream is generic over) and `serde_json`. Nothing is re-exported at the root but `Error`; the public modules are `ask`, `mux`, `link` and `peers`, with `auth` and `pairing` under `sealed` and `forward` under `forward`. No `unsafe` code.
+MSRV Rust 1.89. Version `0.0.0-alpha.0`, not published. A default build depends on `coqui-transport` (by revision, no default features; its `Channel` and `Failure` are what every link and stream is generic over) and `serde_json`. Nothing is re-exported at the root but `Error`; the public modules are `ask`, `mux`, `link` and `peers`, with `auth` and `pairing` under `sealed`, `forward` under `forward` and `places` under `places`. No `unsafe` code.
 
 ## `cabuya::mux`
 
@@ -38,6 +39,8 @@ pub fn Mux::accept(&self, timeout: Option<Duration>) -> Result<Option<Incoming<'
 pub fn Mux::poll_accept(&self, context: &mut Context<'_>) -> Poll<Result<Option<Incoming<'c, C>>, Failure>>   // accept for a task: std alone, no thread, no runtime
 pub async fn Mux::accept_async(&self) -> Result<Option<Incoming<'c, C>>, Failure>   // poll_accept as a future; no timeout of its own
 pub fn Mux::link_state(&self) -> LinkState
+pub fn Mux::usage(&self) -> Usage   // Clone, 'static, Send: for a holder that outlives the borrow of the mux
+pub fn Usage::unused_since(&self) -> Option<Instant>   // None while a stream of either side is held here, accepted or not; one the peer ended counts until its handler lets it go
 pub fn Mux::frame_over_limit(&self) -> Option<Error>    // Some(FrameOverLimit): the last frame refused for the channel's limit; also on Stream and LinkStream
 pub struct EndSignal;                                // Clone, Debug; a stream's end, which a `finish` does not set
 EndSignal::wait(&self, timeout: Option<Duration>) -> bool          // blocks; false when the timeout passes first
@@ -224,6 +227,46 @@ pub struct NoEvents;                                 // impl Events
 
 A host keeps peers in its own registry by implementing `PeerStore`, with no file or prompt involved. `claims` are set by the host and never interpreted here: derive who is speaking from them, not from anything a peer says. Only keys, peers and grants need to survive a restart.
 
+## `cabuya::places` (feature `places`)
+
+```rust
+pub struct SeatLimits { pub total: usize, pub of_a_source: usize, pub ipv6_prefix: u8 }   // non_exhaustive, Describe, Default: 16, 4, 64; zero counts as one
+pub fn SeatLimits::source(&self, address: IpAddr) -> IpAddr   // whom an address is counted for: IPv4 itself (also written as IPv6), an IPv6 network
+pub struct Lobby<S>;    // Clone: the same lobby. S: Clone + Eq is where a connection comes from: an address, a process id
+pub fn Lobby::new(limits: SeatLimits) -> Lobby<S>; pub const fn Lobby::limits(&self) -> &SeatLimits
+pub fn Lobby::enter(&self, source: S, end: impl FnOnce() + Send + 'static) -> Seat<S>   // always seated; dropped, the seat is free
+
+pub struct PlaceLimits { pub total: usize, pub of_a_peer: usize, pub strangers: usize, pub strangers_of_a_source: usize, pub idle: Option<Duration> }   // non_exhaustive, Describe, Default: 32, 4, 8, 2, None
+pub struct Holder<P, S> { pub peer: P, pub known: bool, pub source: S }
+pub struct Places<P, S>;   // Clone: the same places
+pub fn Places::new(limits: PlaceLimits) -> Places<P, S>; pub const fn Places::limits(&self) -> &PlaceLimits
+pub fn Places::enter(&self, holder: Holder<P, S>, end: impl FnOnce() + Send + 'static) -> Option<Place<P, S>>   // None: no room, and nothing was ended
+pub fn Places::end_idle(&self) -> Option<Duration>   // ends what stood unused for `idle`; when to ask again, None without `idle`
+pub fn Place::set_unused_since(&self, since: impl Fn() -> Option<Instant> + Send + 'static)   // Usage::unused_since of the link's mux
+pub fn Place::set_known(&self, known: bool); pub fn Place::is_ended(&self) -> bool   // dropped, the place is free
+// SeatLimits and PlaceLimits: non_defaults(&self) -> Vec<coqui_builder::NonDefault>
+```
+
+For a listener. A connection that proved nothing takes a seat, and drops it once its peer is proven; the link then takes a place. Neither type touches a channel: `end` is what closes the connection from elsewhere. It is called at most once, on the thread of whoever needs the room and with no lock held, and must not block.
+
+- A full `Lobby` always seats the newcomer. When its source holds `of_a_source` seats, the one of them that waited longest ends; when `total` are taken, the one that waited longest of a source that holds the most.
+- Full `Places` refuse the newcomer, unless `idle` is set: then the link unused the longest among those that count for the limit gives way. All limits are decided first, so a refused newcomer ends no link. A peer that is not `known` also counts against `strangers` and `strangers_of_a_source`, so keys made for the purpose take no place of the others.
+- Until `set_unused_since` is called a link counts as used: it never gives way and `end_idle` leaves it.
+- Whether a link is unused is asked when room is needed, so a stream that is on its way then ends with the link.
+
+```rust
+let seat = lobby.enter(lobby.limits().source(address.ip()), end_of(&connection));
+let proven = prove(&proof, &channel, wait, session_message)?;
+drop(seat);
+let holder = Holder { peer: proven.peer, known: true, source: address.ip() };
+let Some(place) = places.enter(holder, end_of(&connection)) else { return Ok(channel.close()) };
+let sealed = Sealed::new(&channel, proven.session);
+serve_with(&sealed, Side::Answered, options, None, &peer, &host, |mux| {
+    let usage = mux.usage();
+    place.set_unused_since(move || usage.unused_since());
+});
+```
+
 ## `cabuya::auth` (feature `sealed`)
 
 ```rust
@@ -358,7 +401,7 @@ cabuya forward HOST --local [ADDR:]PORT=TARGET ...                   # prints "l
 cabuya hosts | cabuya forget NAME
 ```
 
-Gotchas: a link is `u32` little-endian length-prefixed messages over TCP, proved with the pinned key of the named host (`dialed/`), so a host that presents another key is refused. A proved channel takes the record of a full mux frame (`Limits::default().largest_frame()`). `serve` re-reads the grants file on every question and re-checks running streams each second, and a revoked key ends them (`Revoked`). A PIN lasts ten minutes and one attempt. Exit codes: 0 done, 2 any failure with its reason on stderr. One identity has one method, so a host of the other method needs another `--home`. The program does not reconnect.
+Gotchas: a link is `u32` little-endian length-prefixed messages over TCP, proved with the pinned key of the named host (`dialed/`), so a host that presents another key is refused. A proved channel takes the record of a full mux frame (`Limits::default().largest_frame()`). `serve` re-reads the grants file on every question and re-checks running streams each second, and a revoked key ends them (`Revoked`). A PIN lasts ten minutes and one attempt. Exit codes: 0 done, 2 any failure with its reason on stderr. One identity has one method, so a host of the other method needs another `--home`. The program does not reconnect. `serve` holds 16 connections that proved nothing, 4 from one address (`places::SeatLimits`), where a newcomer ends one that waited, and 64 links, 16 of one peer, where one more is refused.
 
 ## Errors
 

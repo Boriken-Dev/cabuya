@@ -1,7 +1,7 @@
 //! `serve` and the listening side of `pair`: accept connections, take a pairing or a proof from each, and serve the link of a proven
 //! peer what its record grants.
 
-use std::net::{SocketAddr, TcpListener};
+use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
@@ -10,6 +10,7 @@ use cabuya::link::{self, Host, Options, Services};
 use cabuya::mux::Side;
 use cabuya::pairing::{self, Answered, PairingHost};
 use cabuya::peers::{Event, Events, FilePeers, PeerRecord, PeerStore as _};
+use cabuya::places::{Holder, Lobby, PlaceLimits, Places, Seat, SeatLimits};
 use coqui_peer::pair::PairingDesk;
 use coqui_peer::{PeerId, TrustStore};
 use coqui_transport::Channel as _;
@@ -40,6 +41,26 @@ struct Listening<'a> {
     desk: &'a PairingDesk,
     pairing: bool,
     on_pairing: &'a [String],
+    places: Places<PeerId, IpAddr>,
+}
+
+/// The links `serve` holds. A person's `connect` and `forward` each make one, and `ssh` one for each session through `connect`, so a
+/// peer may have more than a program that keeps a single link would need.
+fn places() -> Places<PeerId, IpAddr> {
+    let mut limits = PlaceLimits::default();
+    limits.of_a_peer = 16;
+    limits.total = 64;
+    Places::new(limits)
+}
+
+/// What ends `connection` from elsewhere, without waiting.
+fn ending(connection: &TcpStream) -> Result<impl FnOnce() + Send + use<>, String> {
+    let other = connection
+        .try_clone()
+        .map_err(|error| format!("a connection could not be used: {error}"))?;
+    Ok(move || {
+        let _ = other.shutdown(Shutdown::Both);
+    })
 }
 
 /// The services a peer may open, each decided against its record.
@@ -89,9 +110,18 @@ fn grant_paired(grants: &FilePeers, peer: PeerId, tokens: &[String]) -> Result<(
     grants::add(grants, peer, tokens)
 }
 
-/// Answers one connection; the link of a proven peer runs here until it ends.
-fn handle(connection: std::net::TcpStream, proof: &Proof, listening: &Listening<'_>) -> Outcome {
-    let source = connection.peer_addr().ok();
+/// Answers one connection, which holds `seat` until its peer is proven; the link of a proven peer runs here until it ends.
+fn handle(
+    connection: TcpStream,
+    source: SocketAddr,
+    seat: Option<Seat<IpAddr>>,
+    proof: &Proof,
+    listening: &Listening<'_>,
+) -> Outcome {
+    let end = match ending(&connection) {
+        Ok(end) => end,
+        Err(why) => return Outcome::Failed(why),
+    };
     let channel = match wire::channel(connection) {
         Ok(channel) => channel,
         Err(why) => return Outcome::Failed(why),
@@ -106,7 +136,7 @@ fn handle(connection: std::net::TcpStream, proof: &Proof, listening: &Listening<
         proof,
         wire::session_message(proof.method()),
         host,
-        source,
+        Some(source),
         wire::PROOF_WITHIN,
     ) {
         Ok(Answered::Paired(paired)) => {
@@ -118,6 +148,17 @@ fn handle(connection: std::net::TcpStream, proof: &Proof, listening: &Listening<
         }
         Ok(Answered::Proven(done)) => {
             let (peer, accepted) = (done.peer, listening.served);
+            drop(seat);
+            // Only a peer that was paired is proven here, so none is a stranger.
+            let holder = Holder {
+                peer,
+                known: true,
+                source: source.ip(),
+            };
+            let Some(_place) = listening.places.enter(holder, end) else {
+                channel.close();
+                return Outcome::Failed(format!("{peer} was refused: too many links are open"));
+            };
             let sealed =
                 Sealed::new(&channel, done.session).with_check(move || accepted.is_accepted(&peer));
             let host = Host {
@@ -187,28 +228,35 @@ pub fn serve(
         desk: &desk,
         pairing: pair,
         on_pairing,
+        places: places(),
     };
+    let lobby = Lobby::new(SeatLimits::default());
     thread::scope(|scope| {
-        for connection in listener.incoming() {
-            let Ok(connection) = connection else {
+        loop {
+            let Ok((connection, source)) = listener.accept() else {
                 continue;
             };
+            let Ok(end) = ending(&connection) else {
+                continue;
+            };
+            let seat = lobby.enter(lobby.limits().source(source.ip()), end);
             let (proof, listening) = (&proof, &listening);
-            scope.spawn(move || match handle(connection, proof, listening) {
-                Outcome::Paired(peer) => {
-                    println!("paired {peer}");
-                    flush();
-                }
-                Outcome::Served => {}
-                Outcome::Refused { pairing, why } => {
-                    let what = if pairing { "pairing" } else { "proof" };
-                    eprintln!("cabuya: a {what} was refused: {why}");
-                }
-                Outcome::Failed(why) => eprintln!("cabuya: {why}"),
-            });
+            scope.spawn(
+                move || match handle(connection, source, Some(seat), proof, listening) {
+                    Outcome::Paired(peer) => {
+                        println!("paired {peer}");
+                        flush();
+                    }
+                    Outcome::Served => {}
+                    Outcome::Refused { pairing, why } => {
+                        let what = if pairing { "pairing" } else { "proof" };
+                        eprintln!("cabuya: a {what} was refused: {why}");
+                    }
+                    Outcome::Failed(why) => eprintln!("cabuya: {why}"),
+                },
+            );
         }
-    });
-    Ok(0)
+    })
 }
 
 /// `cabuya pair`: shows a PIN and waits for one peer to pair with it, then ends.
@@ -239,12 +287,13 @@ pub fn pair(
         desk: &desk,
         pairing: true,
         on_pairing,
+        places: places(),
     };
-    for connection in listener.incoming() {
-        let Ok(connection) = connection else {
+    loop {
+        let Ok((connection, source)) = listener.accept() else {
             continue;
         };
-        match handle(connection, &proof, &listening) {
+        match handle(connection, source, None, &proof, &listening) {
             Outcome::Paired(peer) => {
                 println!("paired {peer}");
                 flush();
@@ -260,7 +309,6 @@ pub fn pair(
             Outcome::Served => {}
         }
     }
-    Ok(1)
 }
 
 /// The record of `peer`, or an empty one.

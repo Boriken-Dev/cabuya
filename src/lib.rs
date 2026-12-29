@@ -16,6 +16,9 @@ pub mod mux;
 #[cfg_attr(docsrs, doc(cfg(feature = "sealed")))]
 pub mod pairing;
 pub mod peers;
+#[cfg(feature = "places")]
+#[cfg_attr(docsrs, doc(cfg(feature = "places")))]
+pub mod places;
 
 #[cfg(test)]
 mod deadline;

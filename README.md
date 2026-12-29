@@ -22,6 +22,8 @@ a stream carries the application's own messages. See the [documentation](https:/
 - **Joining** (`link`): a gateway that holds two links joins a stream of one to a stream of the other with `join`, which only moves the bytes: message by message, both ways, with half-close and every end passed across.
 - **Proof and pairing** (`auth`, `pairing`, feature `sealed`): Noise or WebCrypto identities, a sealed channel, and PIN
   pairing over any channel.
+- **Limits for a listener** (`places`, feature `places`): seats for connections that proved nothing yet and places for the links
+  of proven peers, counted by source and by peer, so none of them keeps the others out.
 - **Forwarding** (`forward`, feature `forward`): one TCP connection per stream, in either direction, each target its own grant, or a rule (name, `*.suffix`, address or network, port range) the operator writes.
 
 ## Installation
@@ -34,7 +36,8 @@ cargo add cabuya --git https://github.com/Boriken-Dev/cabuya
 | --- | --- | --- |
 | `sealed` | `auth` and `pairing`, with `coqui-peer`, `coqui-peer-noise` and `coqui-peer-webcrypto` | no |
 | `forward` | `forward`, with `socket2` and `coqui-net-acl` | no |
-| `cli` | the `cabuya` program (`sealed`, `forward` and `clap`) | no |
+| `places` | `places`, with `coqui-builder` | no |
+| `cli` | the `cabuya` program (`sealed`, `forward`, `places` and `clap`) | no |
 | `pack` | messages packed with raw deflate, with `miniz_oxide` | no |
 
 Without a feature the crate needs only `coqui-transport` and `serde_json`: a streams-only user carries no cryptography.
@@ -97,6 +100,7 @@ cabuya pair --join HOST:7711 --name box --pin PIN   # on this one
 | `peers` | a peer's claims and grants, behind a store trait, and audit events |
 | `auth` (`sealed`) | identities, proof by Noise or WebCrypto, and the sealed channel |
 | `pairing` (`sealed`) | PIN pairing over any channel |
+| `places` (`places`) | how many connections and links a listener holds, and which one makes room |
 | `forward` (`forward`) | `tcp/1`: a TCP connection per stream |
 
 ## Development

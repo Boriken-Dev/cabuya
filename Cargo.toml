@@ -22,8 +22,10 @@ sealed = ["dep:coqui-peer", "dep:coqui-builder", "dep:coqui-peer-noise", "dep:co
 forward = ["dep:socket2", "dep:coqui-net-acl"]
 # A message may cross a link packed with raw deflate.
 pack = ["dep:miniz_oxide"]
+# Seats for connections that proved nothing yet, and places for the links of proven peers.
+places = ["dep:coqui-builder", "coqui-builder/derive"]
 # The `cabuya` program: pairing, serving, connecting and forwarding from a command line.
-cli = ["sealed", "forward", "dep:clap"]
+cli = ["sealed", "forward", "places", "dep:clap"]
 
 [dependencies]
 coqui-transport = { git = "https://github.com/Boriken-Dev/coqui-transport", rev = "c8b3829786393f89f34b892d223a394d9af1e7d1", default-features = false }

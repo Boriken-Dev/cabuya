@@ -457,3 +457,42 @@ fn pair_waits_for_one_joiner_grants_it_and_ends() {
     );
     assert!(cabuya(client_home.path(), &["hosts"]).stdout.is_empty());
 }
+
+#[test]
+fn connections_that_prove_nothing_keep_no_paired_peer_out() {
+    let _deadline = common::within(120);
+    let port = echo_server();
+    let target = format!("127.0.0.1:{port}");
+    let pair = paired("seats", &[&format!("tcp/1:{target}")]);
+
+    let mut waiting: Vec<_> = (0..5)
+        .map(|_| TcpStream::connect(&pair.address).unwrap())
+        .collect();
+    // The fifth took the seat of the first, long before the time a proof may take.
+    waiting[0]
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    match waiting[0].read(&mut [0; 1]) {
+        Ok(0) => {}
+        Ok(read) => panic!("{read} bytes were sent to a peer that proved nothing"),
+        Err(error) => assert!(
+            !matches!(
+                error.kind(),
+                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+            ),
+            "the first connection still stands"
+        ),
+    }
+
+    let done = connect_with(
+        pair.client_home.path(),
+        &["box", &target],
+        b"in all the same",
+    );
+    assert!(
+        done.status.success(),
+        "{}",
+        String::from_utf8_lossy(&done.stderr)
+    );
+    assert_eq!(done.stdout, b"in all the same");
+}

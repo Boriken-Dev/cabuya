@@ -36,6 +36,8 @@ cabuya pair --join HOST:7711 --name box --pin 123456
 
 The first prints `paired ID` for the joiner, and the second `paired box ID`. The PIN is for one attempt: a wrong one burns it, and it lasts ten minutes. Without `--pin` the joiner reads one line from standard input. `--grant` grants the paired peer a protocol or `tcp/1:RULE` at once; `cabuya grant PEER TOKEN...` does it later, and `cabuya revoke PEER [TOKEN...]` takes grants away, or with none the peer's record and key, so it cannot connect again. A running stream of a revoked peer ends within a second, saying why.
 
+`serve` holds at most 16 connections that have proved nothing yet, 4 of them from one address; one more ends the one that waited longest. A paired peer may hold 16 links, and all of them together 64; one more is refused. A peer may hold that many because each `connect` and `forward` a person runs makes a link of its own, and so does each `ssh` session through `connect`.
+
 `cabuya pair` alone is the one-shot form: it listens, shows a PIN, pairs one joiner, and exits. Its `--join` side takes `--at ADDRESS` when `serve` listens somewhere else than where the pairing happened.
 
 A `tcp/1:RULE` grant names a target (`127.0.0.1:22`) or a pattern: a name, `*.suffix`, an address or network, and a port or range.
