@@ -82,8 +82,8 @@ pub enum ListenEvent {
     CertificateRenewed(String),
     /// The certificate was due and another could not be made, for this reason. The old one goes on.
     CertificateNotMade(String),
-    /// The serial line does not open, for this reason: it was unplugged, or another program holds it. The listener goes on trying and
-    /// says so again only after the line has opened.
+    /// The serial line has not opened for a second, for this reason: it was unplugged, or another program holds it. The listener goes
+    /// on trying and says so again only after the line has opened.
     LineLost(String),
 }
 
@@ -815,11 +815,13 @@ mod tests {
 mod line_tests {
     use super::*;
     use coqui_transport::memory;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc;
 
-    /// A line whose far ends `plugged` holds, which opens as often as `times` says.
+    /// A line that is there at the tries `there` says, counted from 0, and the far ends of those that opened.
+    #[allow(clippy::type_complexity)]
     fn line(
-        times: usize,
+        there: impl Fn(usize) -> bool + Send + Sync + 'static,
     ) -> (
         Listener,
         Arc<Mutex<Vec<memory::Stream>>>,
@@ -827,13 +829,13 @@ mod line_tests {
     ) {
         let plugged = Arc::new(Mutex::new(Vec::new()));
         let far = Arc::clone(&plugged);
+        let tries = AtomicUsize::new(0);
         let line = super::super::line::Line::new(move || {
-            let mut far = far.lock().unwrap();
-            if far.len() == times {
+            if !there(tries.fetch_add(1, Ordering::Relaxed)) {
                 return Err(io::Error::other("it was pulled out"));
             }
             let (near, other) = memory::pipe(1 << 12);
-            far.push(other);
+            far.lock().unwrap().push(other);
             super::super::open::stream(near, &ChannelLimits::default())
                 .map(|channel| Box::new(channel) as Box<dyn Channel>)
         });
@@ -848,37 +850,67 @@ mod line_tests {
         (listener, plugged, told)
     }
 
+    const SOON: Duration = Duration::from_millis(1);
+    const LONG: Duration = Duration::from_secs(60);
+
     #[test]
     fn a_line_is_handed_over_once_at_a_time_and_opened_again() {
-        let (listener, plugged, told) = line(2);
-        let (soon, long) = (Duration::from_millis(1), Duration::from_secs(20));
-        let first = listener.accept(soon).unwrap().expect("the line");
+        let (listener, plugged, _told) = line(|_| true);
+        let first = listener.accept(SOON).unwrap().expect("the line");
         assert!(first.source().is_none());
-        assert!(listener.accept(soon).unwrap().is_none(), "not opened yet");
+        assert!(listener.accept(SOON).unwrap().is_none(), "not opened yet");
         let channel = first.open().unwrap();
-        assert!(listener.accept(soon).unwrap().is_none(), "it is in use");
+        assert!(listener.accept(SOON).unwrap().is_none(), "it is in use");
         drop(channel);
 
-        let second = listener.accept(long).unwrap().expect("it is free again");
+        let second = listener.accept(LONG).unwrap().expect("it is free again");
         assert_eq!(plugged.lock().unwrap().len(), 2);
         let ender = second.ender();
         let channel = second.open().unwrap();
         ender.end();
         assert!(
-            !matches!(channel.receive(Some(long)), Ok(Some(_))),
+            !matches!(channel.receive(Some(LONG)), Ok(Some(_))),
             "it was ended"
         );
-        assert!(channel.is_closed());
-        drop(channel);
+    }
 
-        // The thread that closes it may hold it a moment longer.
-        let until = std::time::Instant::now() + long;
-        while told.try_recv() != Ok(ListenEvent::LineLost("it was pulled out".to_owned())) {
-            assert!(std::time::Instant::now() < until);
-            assert!(listener.accept(soon).unwrap().is_none(), "it is not there");
-        }
-        assert!(listener.accept(soon).unwrap().is_none());
+    #[test]
+    fn a_line_that_opens_at_the_second_try_is_not_told_as_lost() {
+        let (listener, _plugged, told) = line(|number| number != 1);
+        drop(listener.accept(SOON).unwrap().expect("the line"));
+        assert!(listener.accept(LONG).unwrap().is_some());
+        assert!(told.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_line_that_stays_away_is_told_once_long_before_the_wait_is_over() {
+        let (listener, _plugged, told) = line(|number| number == 0);
+        drop(listener.accept(SOON).unwrap().expect("the line"));
+        let begun = std::time::Instant::now();
+        assert!(listener.accept(LONG).unwrap().is_none());
+        assert!(begun.elapsed() < LONG / 2);
+        assert_eq!(
+            told.try_recv(),
+            Ok(ListenEvent::LineLost("it was pulled out".to_owned()))
+        );
+        assert!(
+            listener
+                .accept(Duration::from_millis(1500))
+                .unwrap()
+                .is_none()
+        );
         assert!(told.try_recv().is_err(), "it is told once");
+    }
+
+    #[test]
+    fn a_line_that_ends_at_once_is_not_opened_without_a_pause() {
+        let begun = std::time::Instant::now();
+        let (listener, plugged, _told) = line(|_| true);
+        for _ in 0..3 {
+            drop(listener.accept(LONG).unwrap().expect("the line"));
+        }
+        assert_eq!(plugged.lock().unwrap().len(), 3);
+        assert!(begun.elapsed() >= Duration::from_millis(500));
     }
 
     #[test]

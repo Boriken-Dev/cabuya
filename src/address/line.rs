@@ -10,8 +10,10 @@ use coqui_transport::Channel;
 
 /// Between two looks at whether the last channel is dropped.
 const POLL: Duration = Duration::from_millis(20);
-/// Between two tries at a line that does not open.
+/// From one opening to the next, so that a line that does not open, or ends at once, is not tried without a pause.
 const AGAIN: Duration = Duration::from_millis(250);
+/// How long a line does not open before it is lost: one that its last user is still closing opens within it.
+const LOST: Duration = Duration::from_secs(1);
 
 type Opens = dyn Fn() -> io::Result<Box<dyn Channel>> + Send + Sync;
 
@@ -20,14 +22,17 @@ pub(super) struct Line {
     state: Mutex<State>,
 }
 
-#[derive(Default)]
 struct State {
     /// Opened and not handed over yet.
     ready: Option<Box<dyn Channel>>,
     /// The one handed over last, while somebody holds it.
     used: Weak<Box<dyn Channel>>,
-    /// Whether its loss was told.
-    lost: bool,
+    /// When it was last tried.
+    tried: Instant,
+    /// Since when it does not open.
+    failing: Option<Instant>,
+    /// Whether that was told.
+    told: bool,
 }
 
 impl Line {
@@ -37,7 +42,10 @@ impl Line {
     ) -> io::Result<Self> {
         let state = State {
             ready: Some(open()?),
-            ..State::default()
+            used: Weak::new(),
+            tried: Instant::now(),
+            failing: None,
+            told: false,
         };
         Ok(Self {
             open: Box::new(open),
@@ -49,33 +57,55 @@ impl Line {
     ///
     /// # Errors
     ///
-    /// Why it does not open, the first time only: until it opened again the answer is `None`.
+    /// Why it does not open, once that has lasted [`LOST`], whatever `wait` is; then not again until it has opened.
     pub(super) fn next(&self, wait: Duration) -> io::Result<Option<Arc<Box<dyn Channel>>>> {
         let until = Instant::now() + wait;
         loop {
-            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            let failed = if state.used.strong_count() > 0 {
-                None
-            } else {
-                match state.ready.take().map_or_else(|| (self.open)(), Ok) {
-                    Ok(channel) => {
-                        let channel = Arc::new(channel);
-                        state.used = Arc::downgrade(&channel);
-                        state.lost = false;
-                        return Ok(Some(channel));
+            let pause = {
+                let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                if state.used.strong_count() > 0 {
+                    POLL
+                } else if let Some(channel) = state.ready.take() {
+                    return Ok(Some(state.hand_over(channel)));
+                } else {
+                    let rest = AGAIN.saturating_sub(state.tried.elapsed());
+                    if rest.is_zero() {
+                        state.tried = Instant::now();
+                        match (self.open)() {
+                            Ok(channel) => return Ok(Some(state.hand_over(channel))),
+                            Err(error) => state.failed(error)?,
+                        }
+                        AGAIN
+                    } else {
+                        rest
                     }
-                    Err(error) => Some(error),
                 }
             };
             let left = until.saturating_duration_since(Instant::now());
             if left.is_zero() {
-                return match failed {
-                    Some(error) if !core::mem::replace(&mut state.lost, true) => Err(error),
-                    _ => Ok(None),
-                };
+                return Ok(None);
             }
-            drop(state);
-            thread::sleep(left.min(if failed.is_some() { AGAIN } else { POLL }));
+            thread::sleep(left.min(pause));
         }
+    }
+}
+
+impl State {
+    fn hand_over(&mut self, channel: Box<dyn Channel>) -> Arc<Box<dyn Channel>> {
+        let channel = Arc::new(channel);
+        self.used = Arc::downgrade(&channel);
+        self.failing = None;
+        self.told = false;
+        channel
+    }
+
+    /// Notes that it did not open: the error, when it is time to tell it.
+    fn failed(&mut self, error: io::Error) -> io::Result<()> {
+        let since = *self.failing.get_or_insert_with(Instant::now);
+        if self.told || since.elapsed() < LOST {
+            return Ok(());
+        }
+        self.told = true;
+        Err(error)
     }
 }
