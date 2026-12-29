@@ -104,7 +104,7 @@ fn handle(connection: std::net::TcpStream, proof: &Proof, listening: &Listening<
     let outcome = match pairing::answer(
         &channel,
         proof,
-        wire::PROOF_MESSAGE,
+        wire::session_message(proof.method()),
         host,
         source,
         wire::PROOF_WITHIN,

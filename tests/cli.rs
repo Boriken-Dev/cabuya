@@ -12,6 +12,12 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::thread;
 use std::time::Duration;
 
+use cabuya::auth::{Proof, Sealed, Trust, prove_out, read_identity};
+use cabuya::forward;
+use cabuya::mux::{Limits, Mux, Side};
+use coqui_transport::frame::LengthPrefix;
+use coqui_transport::{Channel as _, StreamChannelBuilder};
+
 const PROGRAM: &str = env!("CARGO_BIN_EXE_cabuya");
 const WAIT: Duration = Duration::from_secs(30);
 
@@ -128,6 +134,8 @@ fn echo_server() -> u16 {
 struct Pair {
     /// Kept so the remote stays up for the test.
     _remote: Running,
+    /// Where it listens.
+    address: String,
     remote_home: Dir,
     client_home: Dir,
     client_id: String,
@@ -160,6 +168,7 @@ fn paired(test: &str, grants: &[&str]) -> Pair {
     assert_eq!(remote.line("paired"), client_id);
     Pair {
         _remote: remote,
+        address,
         remote_home,
         client_home,
         client_id,
@@ -323,6 +332,49 @@ fn forward_maps_a_local_port_onto_a_granted_target() {
         assert_eq!(answer, message);
     }
     drop(forwarding);
+}
+
+/// The program sends only short messages itself, so this is a library peer: `serve` has to read a full mux frame.
+#[test]
+fn serve_takes_a_message_longer_than_one_mux_frame() {
+    let _deadline = common::within(120);
+    let port = echo_server();
+    let target = format!("127.0.0.1:{port}");
+    let pair = paired("long", &[&format!("tcp/1:{target}")]);
+
+    let identity = read_identity(&pair.client_home.path().join("identity")).unwrap();
+    let host = cabuya(pair.remote_home.path(), &["id"]);
+    let host = String::from_utf8(host.stdout).unwrap();
+    let host = host.split_whitespace().next().unwrap().parse().unwrap();
+    let proof = Proof::builder(identity)
+        .responders(Trust::pinned([host]))
+        .build()
+        .unwrap();
+    let channel = StreamChannelBuilder::new()
+        .codec(LengthPrefix::u32_le())
+        .max_message(1 << 20)
+        .stream(TcpStream::connect(&pair.address).unwrap())
+        .build()
+        .unwrap();
+    let limit = proof
+        .method()
+        .record_length(Limits::default().largest_frame());
+    let session = prove_out(&proof, &channel, WAIT, limit).unwrap().session;
+
+    let sealed = Sealed::new(&channel, session);
+    Mux::run(&sealed, Side::Dialed, Limits::default(), None, |mux| {
+        let stream = forward::connect(mux, &target.parse().unwrap()).unwrap();
+        // A round trip first: `serve` has then set its limit, and no longer reads ahead of it.
+        stream.send(b"short").unwrap();
+        assert_eq!(stream.receive(Some(WAIT)).unwrap().unwrap(), b"short");
+        let message = vec![9_u8; 200_000];
+        stream.send(&message).unwrap();
+        let mut answer = Vec::new();
+        while answer.len() < message.len() {
+            answer.extend(stream.receive(Some(WAIT)).unwrap().unwrap());
+        }
+        assert_eq!(answer, message);
+    });
 }
 
 #[test]

@@ -3,14 +3,18 @@
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
-use cabuya::auth::{Identity, Proof, Sealed, Trust, prove_out};
+use cabuya::auth::{Identity, Method, Proof, Sealed, Trust, prove_out};
+use cabuya::mux::Limits;
 use coqui_peer::PeerId;
 use coqui_transport::frame::LengthPrefix;
 use coqui_transport::tcp::Connector;
 use coqui_transport::{StreamChannel, StreamChannelBuilder};
 
-/// The longest message a proof may send, which the proof's own check bounds again.
-pub const PROOF_MESSAGE: usize = 1 << 16;
+/// The channel's limit once a peer is proven: the record of the longest frame this program's mux sends.
+pub fn session_message(method: Method) -> usize {
+    method.record_length(Limits::default().largest_frame())
+}
+
 /// How long a proof or a pairing may take.
 pub const PROOF_WITHIN: Duration = Duration::from_secs(15);
 /// How long a connection may take to open.
@@ -48,7 +52,12 @@ pub fn prove_peer(
         .responders(Trust::pinned([peer]))
         .build()
         .map_err(|error| error.to_string())?;
-    match prove_out(&proof, &channel, PROOF_WITHIN, PROOF_MESSAGE) {
+    match prove_out(
+        &proof,
+        &channel,
+        PROOF_WITHIN,
+        session_message(proof.method()),
+    ) {
         Ok(done) => Ok((channel, done.session)),
         Err(error) => {
             coqui_transport::Channel::close(&channel);
