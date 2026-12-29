@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- The Dart mux no longer takes a send credit below zero for zero when compiled to JavaScript, which let a stream send past its window after a message longer than the window.
 - `Mux::open` and `open_with` answer `Failure::PathLost` once the peer has ended the link. They opened a stream that nothing could end, whose `receive` waited out its whole timeout.
 - An idle link wakes nobody. The reader of a `Mux` waits without limit on a channel that says it can be woken (`Channel::can_wake`), where it came back every 100 ms; it still does on one that cannot. `link::serve` waits for the peer alone while no stream runs, where it looked up every 100 ms.
 - `Sealed::receive` asks its `with_check` while it waits, however long its timeout, and delivers a record that a send had to keep after the wait began, without its caller seeing a timeout for it. It stays asleep otherwise.
@@ -25,6 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- A long message may cross a link packed, as its length and then raw deflate, by two new frames, `takes` and `packed` (`docs/link.md`, "Packed messages"): in Rust behind the feature `pack`, and in JavaScript and Dart. A stream asks for it (`Stream::pack_from`, `LinkStream::pack_from`, `stream.packFrom`, `MuxStream.packFrom`), and a call with `ask::Limits::pack_from` or the `packFrom` option. Off until asked. `Frame` gains `Takes` and `Packed`, and Dart's sealed `Frame` gains `TakesFrame` and `PackedFrame`, which an exhaustive `switch` has to name. A peer built before the frames ends a link on them: set `takes_packed` (`takesPacked`) to false to talk to one.
 - One question, one answer, in Rust (`cabuya::ask`), JavaScript (`cabuya/ask`) and Dart (`ask` and `answer` in `package:cabuya/cabuya.dart`): the asker opens a stream, sends one message and `finish`, and reads the answer part by part or all at once; the answer is whole only once the server's `finish` has arrived, so a lost link or a close without it is an error that says the answer was cut short, and a refusal carries the peer's words. Limits on the question, a part, the whole answer and the time; giving up closes the stream, and the answering side learns of it while it is still working. Nothing on the wire changes.
 - `mux::EndSignal`, `mux::Stream::end_signal` and `LinkStream::end_signal` (a default that answers `Unsupported`): notification of a stream's end, by a wait with a timeout, a poll or a future, which a `finish` does not end. JavaScript gains `stream.whenEnded`, Dart `MuxStream.whenEnded`.
 - `mux::Mux::poll_accept` and `Mux::accept_async`: `accept` for a task, on `std` alone. Any number of tasks and threads wait at once; a stream reaches one that takes it, the link's end reaches all, and a dropped future loses neither a stream nor a wake-up.

@@ -15,7 +15,8 @@ a stream carries the application's own messages. See the [documentation](https:/
 ## Features
 
 - **Streams** (`mux`): named channels inside one link with credit per stream, metadata on open, a distinct cause for every end,
-  and an optional heartbeat. The same wire in Rust, Dart and JavaScript, on one set of vectors.
+  and an optional heartbeat. The same wire in Rust, Dart and JavaScript, on one set of vectors. A long message may cross
+  packed with deflate, when the side sending it asks.
 - **Serving** (`link`, `peers`): who may open what. A proof admits a peer and grants nothing; each open is decided against the
   peer's record, and each running stream again, so a grant taken away ends its stream. A store that cannot be read refuses.
 - **Joining** (`link`): a gateway that holds two links joins a stream of one to a stream of the other with `join`, which only moves the bytes: message by message, both ways, with half-close and every end passed across.
@@ -34,6 +35,7 @@ cargo add cabuya --git https://github.com/Boriken-Dev/cabuya
 | `sealed` | `auth` and `pairing`, with `coqui-peer`, `coqui-peer-noise` and `coqui-peer-webcrypto` | no |
 | `forward` | `forward`, with `socket2` and `coqui-net-acl` | no |
 | `cli` | the `cabuya` program (`sealed`, `forward` and `clap`) | no |
+| `pack` | messages packed with raw deflate, with `miniz_oxide` | no |
 
 Without a feature the crate needs only `coqui-transport` and `serde_json`: a streams-only user carries no cryptography.
 
