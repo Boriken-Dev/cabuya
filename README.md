@@ -101,7 +101,7 @@ cabuya pair --join HOST:7711 --name box --pin PIN   # on this one
 | `mux` | named streams inside one link: frames, limits, flow control, ends |
 | `link` | serving a link under grants, with a capability document and admission, and joining a stream of one link to a stream of another |
 | `peers` | a peer's claims and grants, behind a store trait, and audit events |
-| `auth` (`sealed`) | identities, proof by Noise or WebCrypto, and the sealed channel |
+| `auth` (`sealed`) | identities, kept in the application's storage, proof by Noise or WebCrypto, and the sealed channel |
 | `pairing` (`sealed`) | PIN pairing over any channel |
 | `places` (`places`) | how many connections and links a listener holds, and which one makes room |
 | `forward` (`forward`) | `tcp/1`: a TCP connection per stream |
