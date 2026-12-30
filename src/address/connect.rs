@@ -6,7 +6,7 @@ use core::time::Duration;
 use coqui_peer::{Method as _, PeerId};
 use coqui_transport::Channel;
 
-use super::{Address, OpenError, Opening, open};
+use super::{Address, OpenError, Opening, Reached, reach};
 use crate::Error;
 use crate::auth::{Proof, Session, prove_out};
 
@@ -43,12 +43,15 @@ pub struct Connected {
     pub session: Session,
     /// Who is there.
     pub peer: PeerId,
+    /// Where, as [`Reached::at`] says.
+    pub at: Option<std::net::SocketAddr>,
 }
 
 impl fmt::Debug for Connected {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Connected")
             .field("peer", &self.peer)
+            .field("at", &self.at)
             .field("session", &self.session)
             .finish_non_exhaustive()
     }
@@ -108,7 +111,7 @@ pub fn connect(
             .initiate()
             .map_err(|error| ConnectError::NoTrust(Error::Proof(error.to_string())))?,
     );
-    let channel = open(address, opening)?;
+    let Reached { channel, at, .. } = reach(address, opening)?;
     match prove_out(proof, &channel, proving.within, proving.session_message) {
         Ok(done) => {
             // A channel that cannot bound what it reads ahead has no bound to raise.
@@ -117,6 +120,7 @@ pub fn connect(
                 channel,
                 session: done.session,
                 peer: done.peer,
+                at,
             })
         }
         Err(error) => {

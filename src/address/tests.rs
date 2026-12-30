@@ -108,6 +108,26 @@ fn a_pipe_is_a_name_or_a_path() {
     assert!(place(r"pipe://\\.\pipe\door") == Place::PipeAt(r"\\.\pipe\door".to_owned()));
     assert!(Address::parse("pipe://").is_err());
     assert!(Address::parse("pipe://name/more").is_err());
+
+    let folder = std::path::Path::new("/run/user/7");
+    let named = Address::parse("pipe://door").unwrap();
+    if cfg!(unix) {
+        let found = named.pipe_name(Some(folder)).unwrap();
+        assert!(found.path().starts_with(folder), "{found:?}");
+        assert!(matches!(named.pipe_name(None), Err(OpenError::Settings(_))));
+    } else {
+        assert!(named.pipe_name(None).is_ok());
+    }
+}
+
+#[cfg(all(feature = "pipe", feature = "tcp"))]
+#[test]
+fn an_address_of_another_carrier_names_no_pipe() {
+    let address = Address::parse("tcp://host:1").unwrap();
+    assert_eq!(
+        address.pipe_name(None).unwrap_err(),
+        OpenError::NotTaken(Carrier::Tcp)
+    );
 }
 
 #[cfg(feature = "websocket")]
@@ -116,7 +136,8 @@ fn a_web_address_keeps_its_path_and_hides_its_query() {
     let text = "wss://host.example/link?token=hunter2";
     let address = Address::parse(text).unwrap();
     assert!(!address.to_string().contains("hunter2"), "{address}");
-    assert!(!format!("{address:?}").contains("hunter2"));
+    assert!(!format!("{address:?} {:?}", address.place()).contains("hunter2"));
+    assert!(format!("{:?}", address.place()).contains("host.example/link"));
     assert!(address.to_string().starts_with("wss://host.example/link"));
     assert_eq!(address.as_str_with_secrets(), text);
     assert_eq!(kind("ws://me:hunter2@host"), AddressError::Credentials);
@@ -182,6 +203,11 @@ fn a_command_is_split_by_spaces_and_quotes_and_shows_only_its_program() {
     let shown = address.to_string();
     assert!(
         shown.starts_with(r"stdio://C:\bin\ssh.exe") && !shown.contains("key"),
+        "{shown}"
+    );
+    let shown = format!("{:?}", address.place());
+    assert!(
+        shown.contains("ssh.exe") && !shown.contains("key"),
         "{shown}"
     );
     assert_eq!(

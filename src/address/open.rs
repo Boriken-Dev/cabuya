@@ -225,6 +225,37 @@ impl fmt::Display for OpenError {
 
 impl core::error::Error for OpenError {}
 
+/// A channel, and where its other end is.
+#[non_exhaustive]
+pub struct Reached {
+    /// The channel. **Its other end has proved nothing.**
+    pub channel: Box<dyn Channel>,
+    /// Which of a name's addresses answered, over TCP. `None` on every other carrier: the web ones do not tell.
+    pub at: Option<std::net::SocketAddr>,
+    /// The program at the other end of a pipe, as the system knows it; `None` when it does not say, and on another carrier.
+    #[cfg(feature = "pipe")]
+    pub program: Option<coqui_transport_pipe::OsIdentity>,
+}
+
+impl Reached {
+    fn new(channel: Box<dyn Channel>) -> Self {
+        Self {
+            channel,
+            at: None,
+            #[cfg(feature = "pipe")]
+            program: None,
+        }
+    }
+}
+
+impl fmt::Debug for Reached {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Reached")
+            .field("at", &self.at)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Opens a channel to `address`. **Its other end has proved nothing**: run a proof on it before anything else crosses, as `connect`
 /// does.
 ///
@@ -232,6 +263,15 @@ impl core::error::Error for OpenError {}
 ///
 /// [`OpenError`], which names each place tried and what it answered.
 pub fn open(address: &Address, opening: &Opening) -> Result<Box<dyn Channel>, OpenError> {
+    reach(address, opening).map(|reached| reached.channel)
+}
+
+/// As [`open`], and says where the other end is.
+///
+/// # Errors
+///
+/// As [`open`].
+pub fn reach(address: &Address, opening: &Opening) -> Result<Reached, OpenError> {
     if !opening.carriers.has(address.carrier) {
         return Err(OpenError::NotTaken(address.carrier));
     }
@@ -242,11 +282,11 @@ pub fn open(address: &Address, opening: &Opening) -> Result<Box<dyn Channel>, Op
         feature = "webtransport"
     ))]
     let until = Instant::now() + opening.within;
-    match &address.place {
+    let opened: Result<Box<dyn Channel>, OpenError> = match &address.place {
         #[cfg(feature = "tcp")]
-        Place::Tcp { host, port } => tcp(host, *port, until, opening),
+        Place::Tcp { host, port } => return tcp(host, *port, until, opening),
         #[cfg(feature = "pipe")]
-        Place::PipeNamed(_) | Place::PipeAt(_) => pipe(address, until, opening),
+        Place::PipeNamed(_) | Place::PipeAt(_) => return pipe(address, until, opening),
         #[cfg(feature = "websocket")]
         Place::WebSocket(url) => {
             use coqui_transport::Connector as _;
@@ -267,7 +307,9 @@ pub fn open(address: &Address, opening: &Opening) -> Result<Box<dyn Channel>, Op
         Place::Command(command) => program(command, &opening.limits)
             .map(boxed)
             .map_err(|error| io_failed(address, &error)),
-    }
+    };
+    #[allow(unreachable_code)]
+    opened.map(Reached::new)
 }
 
 /// This process's own standard input and output as a channel, for a program another one opens as `stdio://…`. Nothing else in the
@@ -365,12 +407,7 @@ fn resolved(host: &str, port: u16, until: Instant) -> Result<Vec<SocketAddr>, Op
 }
 
 #[cfg(feature = "tcp")]
-fn tcp(
-    host: &str,
-    port: u16,
-    until: Instant,
-    opening: &Opening,
-) -> Result<Box<dyn Channel>, OpenError> {
+fn tcp(host: &str, port: u16, until: Instant, opening: &Opening) -> Result<Reached, OpenError> {
     let found = resolved(host, port, until)?;
     let mut tried = Vec::new();
     for (index, at) in found.iter().enumerate() {
@@ -386,7 +423,12 @@ fn tcp(
             tcp_at(*at, share, &opening.limits)
         };
         match opened {
-            Ok(channel) => return Ok(boxed(channel)),
+            Ok(channel) => {
+                return Ok(Reached {
+                    at: Some(*at),
+                    ..Reached::new(boxed(channel))
+                });
+            }
             Err(error) => tried.push(Tried {
                 at: at.to_string(),
                 failure: failure_of(&error),
@@ -448,27 +490,27 @@ pub(super) fn pipe_name(
 }
 
 #[cfg(feature = "pipe")]
-fn pipe(
-    address: &Address,
-    until: Instant,
-    opening: &Opening,
-) -> Result<Box<dyn Channel>, OpenError> {
+fn pipe(address: &Address, until: Instant, opening: &Opening) -> Result<Reached, OpenError> {
     use coqui_transport::Connector as _;
     let name =
         pipe_name(&address.place, opening.sockets.as_deref()).map_err(OpenError::Settings)?;
     let pipe = coqui_transport_pipe::Connector::new(name)
         .connect(left(until))
         .map_err(|error| io_failed(address, &io::Error::from(error)))?;
-    if opening.same_user
-        && !matches!(
-            pipe.peer().and_then(|peer| peer.is_current_user()),
-            Ok(Some(true))
-        )
-    {
+    let program = pipe.peer().ok();
+    let is_ours = || {
+        program
+            .as_ref()
+            .and_then(|program| program.is_current_user().ok()?)
+    };
+    if opening.same_user && is_ours() != Some(true) {
         return Err(OpenError::OtherUser);
     }
     stream(pipe, &opening.limits)
-        .map(boxed)
+        .map(|channel| Reached {
+            program,
+            ..Reached::new(boxed(channel))
+        })
         .map_err(|error| io_failed(address, &error))
 }
 

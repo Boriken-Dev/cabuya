@@ -12,12 +12,8 @@ use coqui_transport::{Capabilities, Channel, Datagrams, Failure};
 
 use super::{Address, Carrier, Carriers, ChannelLimits, Place};
 
-/// How long a listener that cannot wait for a connection itself sleeps between two looks.
-#[cfg(feature = "tcp")]
-const POLL: Duration = Duration::from_millis(20);
-
 /// How a listener is set up.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct Listening {
     /// The carriers taken. Default [`Carriers::default`], so a serial line only by name. A program is opened, never listened on.
@@ -28,8 +24,18 @@ pub struct Listening {
     pub sockets: Option<PathBuf>,
     /// The mode of a Unix socket's file. Default none: this user alone, `0o600`.
     pub socket_mode: Option<u32>,
+    /// The group of a Unix socket's file, which a `socket_mode` such as `0o660` lets in. Default none: the process's own. Windows has
+    /// none, and refuses it.
+    #[cfg(feature = "pipe")]
+    pub socket_group: Option<coqui_transport_pipe::SocketGroup>,
+    /// Whether a Unix socket may be made in a folder that others can write to, who could then put one of their own in its place.
+    /// Default `false`.
+    pub shared_folder: bool,
     /// Whether a named pipe takes clients from other machines, which Windows alone can. Default `false`.
     pub remote_clients: bool,
+    /// Who may do what with a named pipe, as a security descriptor in SDDL. Default none: this user alone. Unix has none, and
+    /// refuses it.
+    pub security_descriptor: Option<String>,
     /// Which pages of a browser may connect over a WebSocket or WebTransport. A program sends no origin and is not asked.
     pub origins: Origins,
     /// PEM files with the certificate chain and with its key, needed for `wss`. For `webtransport` without them one is made.
@@ -40,8 +46,50 @@ pub struct Listening {
     /// The packet sizes of `webtransport` connections.
     #[cfg(feature = "webtransport")]
     pub mtu: coqui_transport_web::webtransport::Mtu,
+    /// How long a listener sleeps between two looks where the system does not wake it: for a connection over TCP, and for the end of a
+    /// serial line's last channel. It is what a caller may wait, and how often an idle listener wakes. Default 20 milliseconds; zero
+    /// is refused.
+    pub poll: Duration,
+    /// The least time from one opening of a serial line to the next: it is opened again at once after a long link, and later after one
+    /// that ended right away, or when it does not open. What a peer sends while it is closed is lost. Default 250 milliseconds; never
+    /// less than `poll`. A line is told as lost at the first try a second or more after it began to fail, so a longer time tells it
+    /// later.
+    #[cfg(feature = "serial")]
+    pub reopen: Duration,
+    /// Whether a serial line that does not open yet is listened on all the same, and handed over once it does, as when its adapter is
+    /// plugged in later. Default `false`: it is an error of [`Listener::bind`].
+    #[cfg(feature = "serial")]
+    pub absent_line: bool,
     /// Who is told what the listener let go.
     pub told: Told,
+}
+
+impl Default for Listening {
+    fn default() -> Self {
+        Self {
+            carriers: Carriers::default(),
+            limits: ChannelLimits::default(),
+            sockets: None,
+            socket_mode: None,
+            #[cfg(feature = "pipe")]
+            socket_group: None,
+            shared_folder: false,
+            remote_clients: false,
+            security_descriptor: None,
+            origins: Origins::default(),
+            certificate: None,
+            #[cfg(feature = "webtransport")]
+            made: super::MadeSettings::default(),
+            #[cfg(feature = "webtransport")]
+            mtu: coqui_transport_web::webtransport::Mtu::default(),
+            poll: Duration::from_millis(20),
+            #[cfg(feature = "serial")]
+            reopen: Duration::from_millis(250),
+            #[cfg(feature = "serial")]
+            absent_line: false,
+            told: Told::default(),
+        }
+    }
 }
 
 /// Which pages of a browser may connect. Any page a person opens can try, also to a listener on their own machine.
@@ -176,6 +224,8 @@ pub struct Listener {
     address: Address,
     #[cfg(any(feature = "tcp", feature = "pipe"))]
     limits: ChannelLimits,
+    #[cfg(feature = "tcp")]
+    poll: Duration,
     told: Told,
 }
 
@@ -202,6 +252,11 @@ impl Listener {
         if !listening.carriers.has(carrier) {
             return Err(ListenError::NotTaken(carrier));
         }
+        if listening.poll.is_zero() {
+            return Err(ListenError::Settings(
+                "`poll` is zero: a listener would look without a pause".to_owned(),
+            ));
+        }
         let (bound, address) = match &address.place {
             #[cfg(feature = "tcp")]
             Place::Tcp { host, port } => {
@@ -218,6 +273,15 @@ impl Listener {
                     .remote_clients(listening.remote_clients);
                 if let Some(mode) = listening.socket_mode {
                     builder = builder.socket_mode(mode);
+                }
+                if let Some(group) = &listening.socket_group {
+                    builder = builder.socket_group(Some(group.clone()));
+                }
+                if listening.shared_folder {
+                    builder = builder.shared_directory(true);
+                }
+                if let Some(descriptor) = &listening.security_descriptor {
+                    builder = builder.security_descriptor(Some(descriptor.clone()));
                 }
                 let listener = builder
                     .build()
@@ -283,10 +347,15 @@ impl Listener {
             #[cfg(feature = "serial")]
             Place::Serial { device, options } => {
                 let (device, options, limits) = (device.clone(), *options, listening.limits);
-                let line = super::line::Line::new(move || {
-                    super::open::serial(&device, &options, &limits)
-                        .map(|channel| Box::new(channel) as Box<dyn Channel>)
-                })
+                let line = super::line::Line::new(
+                    listening.poll,
+                    listening.reopen,
+                    listening.absent_line,
+                    move || {
+                        super::open::serial(&device, &options, &limits)
+                            .map(|channel| Box::new(channel) as Box<dyn Channel>)
+                    },
+                )
                 .map_err(|error| ListenError::Bind(error.to_string()))?;
                 (Bound::Serial(line), address.clone())
             }
@@ -298,6 +367,8 @@ impl Listener {
             address,
             #[cfg(any(feature = "tcp", feature = "pipe"))]
             limits: listening.limits,
+            #[cfg(feature = "tcp")]
+            poll: listening.poll,
             told: listening.told.clone(),
         })
     }
@@ -350,7 +421,7 @@ impl Listener {
                             if left.is_zero() {
                                 return Ok(None);
                             }
-                            thread::sleep(left.min(POLL));
+                            thread::sleep(left.min(self.poll));
                         }
                         Err(error) => return self.went_wrong(error, wait),
                     }
@@ -821,6 +892,8 @@ mod line_tests {
     /// A line that is there at the tries `there` says, counted from 0, and the far ends of those that opened.
     #[allow(clippy::type_complexity)]
     fn line(
+        reopen: Duration,
+        absent: bool,
         there: impl Fn(usize) -> bool + Send + Sync + 'static,
     ) -> (
         Listener,
@@ -830,7 +903,7 @@ mod line_tests {
         let plugged = Arc::new(Mutex::new(Vec::new()));
         let far = Arc::clone(&plugged);
         let tries = AtomicUsize::new(0);
-        let line = super::super::line::Line::new(move || {
+        let line = super::super::line::Line::new(SOON, reopen, absent, move || {
             if !there(tries.fetch_add(1, Ordering::Relaxed)) {
                 return Err(io::Error::other("it was pulled out"));
             }
@@ -845,17 +918,20 @@ mod line_tests {
             address: Address::parse("serial://COM3").unwrap(),
             #[cfg(any(feature = "tcp", feature = "pipe"))]
             limits: ChannelLimits::default(),
+            #[cfg(feature = "tcp")]
+            poll: SOON,
             told: Told::new(move |event| drop(tell.send(event.clone()))),
         };
         (listener, plugged, told)
     }
 
     const SOON: Duration = Duration::from_millis(1);
+    const REOPEN: Duration = Duration::from_millis(250);
     const LONG: Duration = Duration::from_secs(60);
 
     #[test]
     fn a_line_is_handed_over_once_at_a_time_and_opened_again() {
-        let (listener, plugged, _told) = line(|_| true);
+        let (listener, plugged, _told) = line(REOPEN, false, |_| true);
         let first = listener.accept(SOON).unwrap().expect("the line");
         assert!(first.source().is_none());
         assert!(listener.accept(SOON).unwrap().is_none(), "not opened yet");
@@ -876,7 +952,7 @@ mod line_tests {
 
     #[test]
     fn a_line_that_opens_at_the_second_try_is_not_told_as_lost() {
-        let (listener, _plugged, told) = line(|number| number != 1);
+        let (listener, _plugged, told) = line(REOPEN, false, |number| number != 1);
         drop(listener.accept(SOON).unwrap().expect("the line"));
         assert!(listener.accept(LONG).unwrap().is_some());
         assert!(told.try_recv().is_err());
@@ -884,7 +960,7 @@ mod line_tests {
 
     #[test]
     fn a_line_that_stays_away_is_told_once_long_before_the_wait_is_over() {
-        let (listener, _plugged, told) = line(|number| number == 0);
+        let (listener, _plugged, told) = line(REOPEN, false, |number| number == 0);
         drop(listener.accept(SOON).unwrap().expect("the line"));
         let begun = std::time::Instant::now();
         assert!(listener.accept(LONG).unwrap().is_none());
@@ -905,12 +981,30 @@ mod line_tests {
     #[test]
     fn a_line_that_ends_at_once_is_not_opened_without_a_pause() {
         let begun = std::time::Instant::now();
-        let (listener, plugged, _told) = line(|_| true);
+        let (listener, plugged, _told) = line(REOPEN, false, |_| true);
         for _ in 0..3 {
             drop(listener.accept(LONG).unwrap().expect("the line"));
         }
         assert_eq!(plugged.lock().unwrap().len(), 3);
-        assert!(begun.elapsed() >= Duration::from_millis(500));
+        assert!(begun.elapsed() >= REOPEN * 2);
+    }
+
+    #[test]
+    fn a_line_that_is_not_there_yet_is_waited_for_when_the_caller_says_so() {
+        let (listener, _plugged, told) = line(REOPEN, true, |number| number > 5);
+        assert!(listener.accept(LONG).unwrap().is_none());
+        assert!(matches!(told.try_recv(), Ok(ListenEvent::LineLost(_))));
+        assert!(listener.accept(LONG).unwrap().is_some(), "plugged in");
+        assert!(told.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_line_with_no_time_between_two_openings_is_opened_at_the_next_look() {
+        let (listener, _plugged, _told) = line(Duration::ZERO, false, |_| true);
+        drop(listener.accept(SOON).unwrap().expect("the line"));
+        let begun = std::time::Instant::now();
+        assert!(listener.accept(LONG).unwrap().is_some());
+        assert!(begun.elapsed() < LONG / 2);
     }
 
     #[test]
@@ -926,5 +1020,7 @@ mod line_tests {
             Listener::bind(&address, &listening),
             Err(ListenError::Bind(_))
         ));
+        listening.absent_line = true;
+        assert!(Listener::bind(&address, &listening).is_ok());
     }
 }

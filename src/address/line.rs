@@ -8,10 +8,6 @@ use std::time::Instant;
 
 use coqui_transport::Channel;
 
-/// Between two looks at whether the last channel is dropped.
-const POLL: Duration = Duration::from_millis(20);
-/// From one opening to the next, so that a line that does not open, or ends at once, is not tried without a pause.
-const AGAIN: Duration = Duration::from_millis(250);
 /// How long a line does not open before it is lost: one that its last user is still closing opens within it.
 const LOST: Duration = Duration::from_secs(1);
 
@@ -19,6 +15,10 @@ type Opens = dyn Fn() -> io::Result<Box<dyn Channel>> + Send + Sync;
 
 pub(super) struct Line {
     open: Box<Opens>,
+    /// Between two looks at whether the last channel is dropped.
+    poll: Duration,
+    /// From one opening to the next, so that a line that does not open, or ends at once, is not tried without a pause.
+    again: Duration,
     state: Mutex<State>,
 }
 
@@ -36,19 +36,28 @@ struct State {
 }
 
 impl Line {
-    /// Opens the line, so that one that is not there is known at once.
+    /// Opens the line, so that one that is not there is known at once; with `absent` such a line is waited for.
     pub(super) fn new(
+        poll: Duration,
+        again: Duration,
+        absent: bool,
         open: impl Fn() -> io::Result<Box<dyn Channel>> + Send + Sync + 'static,
     ) -> io::Result<Self> {
+        let ready = match open() {
+            Err(_) if absent => None,
+            opened => Some(opened?),
+        };
         let state = State {
-            ready: Some(open()?),
+            failing: ready.is_none().then(Instant::now),
+            ready,
             used: Weak::new(),
             tried: Instant::now(),
-            failing: None,
             told: false,
         };
         Ok(Self {
             open: Box::new(open),
+            poll,
+            again: again.max(poll),
             state: Mutex::new(state),
         })
     }
@@ -64,18 +73,18 @@ impl Line {
             let pause = {
                 let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
                 if state.used.strong_count() > 0 {
-                    POLL
+                    self.poll
                 } else if let Some(channel) = state.ready.take() {
                     return Ok(Some(state.hand_over(channel)));
                 } else {
-                    let rest = AGAIN.saturating_sub(state.tried.elapsed());
+                    let rest = self.again.saturating_sub(state.tried.elapsed());
                     if rest.is_zero() {
                         state.tried = Instant::now();
                         match (self.open)() {
                             Ok(channel) => return Ok(Some(state.hand_over(channel))),
                             Err(error) => state.failed(error)?,
                         }
-                        AGAIN
+                        self.again
                     } else {
                         rest
                     }

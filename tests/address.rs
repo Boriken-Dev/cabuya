@@ -11,6 +11,8 @@ use std::time::{Duration, Instant};
 
 #[cfg(any(feature = "websocket", feature = "webtransport"))]
 use cabuya::address::ListenError;
+#[cfg(any(feature = "tcp", feature = "pipe"))]
+use cabuya::address::reach;
 use cabuya::address::{Address, Listener, Listening, Opening, open};
 #[cfg(any(feature = "tcp", all(feature = "websocket", feature = "webtransport")))]
 use cabuya::address::{Carrier, Carriers, OpenError};
@@ -140,6 +142,83 @@ fn a_message_over_the_unproven_limit_ends_the_channel() {
         .send(&[7; cabuya::address::UNPROVEN_MESSAGE + 1])
         .unwrap();
     assert!(channel.receive(Some(WAIT)).is_err());
+}
+
+#[cfg(feature = "tcp")]
+#[test]
+fn a_name_says_which_of_its_addresses_was_reached() {
+    let there = Listener::bind(&address("tcp://127.0.0.1:0"), &Listening::default()).unwrap();
+    let text = there.address().to_string();
+    let at = text.strip_prefix("tcp://").unwrap();
+    let port = at.rsplit(':').next().unwrap();
+    let reached = reach(
+        &address(&format!("tcp://localhost:{port}")),
+        &Opening::default(),
+    )
+    .unwrap();
+    assert_eq!(reached.at, Some(at.parse().unwrap()));
+}
+
+#[cfg(feature = "tcp")]
+#[test]
+fn a_listener_that_would_look_without_a_pause_is_refused() {
+    let mut listening = Listening::default();
+    listening.poll = Duration::ZERO;
+    let refused = Listener::bind(&address("tcp://127.0.0.1:0"), &listening).unwrap_err();
+    assert!(refused.to_string().contains("`poll`"), "{refused}");
+}
+
+#[cfg(feature = "pipe")]
+#[test]
+fn who_may_come_to_a_pipe_is_said_in_the_system_s_own_way() {
+    let name = format!("cabuya-shared-{}", std::process::id());
+    let folder = std::env::temp_dir().join(&name);
+    let at = address(&format!("pipe://{name}"));
+    let mut listening = Listening::default();
+    #[cfg(windows)]
+    {
+        let me = coqui_transport_pipe::current_user().unwrap();
+        listening.security_descriptor = Some(format!("D:P(A;;GA;;;{me})"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::set_permissions(&folder, PermissionsExt::from_mode(0o777)).unwrap();
+        let group = folder.metadata().unwrap().gid();
+        listening.sockets = Some(folder.clone());
+        listening.socket_mode = Some(0o660);
+        listening.socket_group = Some(coqui_transport_pipe::SocketGroup::Id(group));
+        // Others could put a socket of their own in its place.
+        assert!(Listener::bind(&at, &listening).is_err());
+        listening.shared_folder = true;
+    }
+    let listener = Listener::bind(&at, &listening).unwrap();
+    let path = at.pipe_name(listening.sockets.as_deref()).unwrap();
+    assert!(path.path().to_string_lossy().contains(&name), "{path:?}");
+    let mut opening = Opening::default();
+    opening.sockets.clone_from(&listening.sockets);
+    talks(&listener, &opening);
+    let reached = reach(&at, &opening).unwrap();
+    assert_eq!(reached.at, None);
+    let program = reached.program.unwrap();
+    assert_eq!(program.is_current_user().unwrap(), Some(true));
+    drop(listener);
+
+    // What the system does not have is refused, never left out in silence.
+    #[cfg(windows)]
+    {
+        listening.socket_group = Some(coqui_transport_pipe::SocketGroup::Id(0));
+    }
+    #[cfg(unix)]
+    {
+        listening.security_descriptor = Some("D:P(A;;GA;;;WD)".to_owned());
+    }
+    let refused = Listener::bind(&at, &listening);
+    if cfg!(unix) {
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+    assert!(refused.is_err());
 }
 
 #[cfg(feature = "pipe")]

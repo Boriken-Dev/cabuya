@@ -55,7 +55,9 @@ pub use listen::{Arrival, Ender, ListenError, ListenEvent, Listener, Listening, 
 #[cfg(feature = "webtransport")]
 #[cfg_attr(docsrs, doc(cfg(feature = "webtransport")))]
 pub use made::MadeSettings;
-pub use open::{ChannelLimits, OpenError, Opening, Tried, UNPROVEN_MESSAGE, open, own_streams};
+pub use open::{
+    ChannelLimits, OpenError, Opening, Reached, Tried, UNPROVEN_MESSAGE, open, own_streams, reach,
+};
 #[cfg(feature = "serial")]
 #[cfg_attr(docsrs, doc(cfg(feature = "serial")))]
 pub use serial::{SerialError, SerialOptions};
@@ -258,27 +260,83 @@ impl fmt::Display for CommandError {
 #[cfg(feature = "stdio")]
 impl core::error::Error for CommandError {}
 
-/// The place an address names on its carrier.
+/// What an address names on its carrier, for a caller that does something else with it than open it: carry it through another
+/// peer, or look whether it is there. Each stands behind its carrier's feature. `Debug` hides what [`Address`] hides.
 #[derive(Clone, PartialEq, Eq)]
-enum Place {
+#[non_exhaustive]
+pub enum Place {
+    /// A TCP port of a host.
     #[cfg(feature = "tcp")]
-    Tcp { host: String, port: u16 },
-    /// Looked up among this user's pipes, or in the folder the caller gives.
+    #[cfg_attr(docsrs, doc(cfg(feature = "tcp")))]
+    Tcp {
+        /// A name or an IP address, without brackets. A name is not resolved yet.
+        host: String,
+        /// The port.
+        port: u16,
+    },
+    /// A name, looked up among this user's pipes, or in the folder the caller gives.
     #[cfg(feature = "pipe")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "pipe")))]
     PipeNamed(String),
+    /// The path of a pipe or a Unix socket.
     #[cfg(feature = "pipe")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "pipe")))]
     PipeAt(String),
+    /// A `ws` or `wss` URL. Its query may be a secret.
     #[cfg(feature = "websocket")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "websocket")))]
     WebSocket(url::Url),
+    /// A `webtransport` URL, with a port. Its query may be a secret.
     #[cfg(feature = "webtransport")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "webtransport")))]
     WebTransport(url::Url),
+    /// A serial line.
     #[cfg(feature = "serial")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "serial")))]
     Serial {
+        /// A path on Unix, a name such as `COM3` on Windows.
         device: String,
+        /// The settings the address gives.
         options: SerialOptions,
     },
+    /// A program and its arguments, which may hold a secret.
     #[cfg(feature = "stdio")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "stdio")))]
     Command(Vec<String>),
+}
+
+impl fmt::Debug for Place {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            #[cfg(feature = "tcp")]
+            Self::Tcp { host, port } => write!(f, "Tcp({host}, {port})"),
+            #[cfg(feature = "pipe")]
+            Self::PipeNamed(name) => write!(f, "PipeNamed({name})"),
+            #[cfg(feature = "pipe")]
+            Self::PipeAt(path) => write!(f, "PipeAt({path})"),
+            #[cfg(feature = "websocket")]
+            Self::WebSocket(url) => web(f, "WebSocket", url),
+            #[cfg(feature = "webtransport")]
+            Self::WebTransport(url) => web(f, "WebTransport", url),
+            #[cfg(feature = "serial")]
+            Self::Serial { device, options } => write!(f, "Serial({device}, {options:?})"),
+            #[cfg(feature = "stdio")]
+            Self::Command(command) => write!(
+                f,
+                "Command({}, ..)",
+                command.first().map_or("", String::as_str)
+            ),
+        }
+    }
+}
+
+#[cfg(any(feature = "websocket", feature = "webtransport"))]
+fn web(f: &mut fmt::Formatter<'_>, name: &str, url: &url::Url) -> fmt::Result {
+    let mut shown = url.clone();
+    if url.query().is_some() {
+        shown.set_query(Some("***"));
+    }
+    write!(f, "{name}({shown})")
 }
 
 /// Where a peer is. Reading one resolves no name and opens nothing.
@@ -408,6 +466,31 @@ impl Address {
         self.carrier
     }
 
+    /// What it names there. It holds what `Display` hides: a command's arguments, and the query of a web address.
+    #[must_use]
+    pub const fn place(&self) -> &Place {
+        &self.place
+    }
+
+    /// The pipe or socket it names, for a caller that sets up its own end of one: `sockets` is the folder a name is looked up in on
+    /// Unix, as in [`Opening::sockets`].
+    ///
+    /// # Errors
+    ///
+    /// [`OpenError::NotTaken`] for an address of another carrier, [`OpenError::Settings`] for a name that does not serve, or has no
+    /// folder.
+    #[cfg(feature = "pipe")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "pipe")))]
+    pub fn pipe_name(
+        &self,
+        sockets: Option<&std::path::Path>,
+    ) -> Result<coqui_transport_pipe::PipeName, OpenError> {
+        if self.carrier != Carrier::Pipe {
+            return Err(OpenError::NotTaken(self.carrier));
+        }
+        open::pipe_name(&self.place, sockets).map_err(OpenError::Settings)
+    }
+
     /// The text as it was read, with a command's arguments and a query that `Display` hides. Do not log it.
     #[must_use]
     pub fn as_str_with_secrets(&self) -> &str {
@@ -524,8 +607,13 @@ fn web_url(text: &ConnectionString) -> Result<url::Url, AddressError> {
 
 /// Splits a command line into its program and arguments: spaces separate them, `"` or `'` groups (the quote is dropped), and nothing
 /// is an escape, so a Windows path stays as written.
+///
+/// # Errors
+///
+/// [`CommandError`] for a line that names no program, or a quote that is not closed.
 #[cfg(feature = "stdio")]
-fn split_command(line: &str) -> Result<Vec<String>, CommandError> {
+#[cfg_attr(docsrs, doc(cfg(feature = "stdio")))]
+pub fn split_command(line: &str) -> Result<Vec<String>, CommandError> {
     let mut arguments = Vec::new();
     let mut current = String::new();
     let mut started = false;
