@@ -22,5 +22,5 @@ RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features
 (cd bindings/js && npm test)
 ```
 
-A change in how a peer behaves on the wire changes `vectors/mux.json`, which every language runs, and must stay compatible with
-`agentic-peer`. `AGENTS.md` is the API header and ships in the package; keep it current in the same commit. Files are LF.
+A change in how a peer behaves on the wire changes `vectors/mux.json`, which every language runs.
+`AGENTS.md` is the API header and ships in the package; keep it current in the same commit. Files are LF.

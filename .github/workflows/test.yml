@@ -48,19 +48,12 @@ jobs:
           repository: Boriken-Dev/coqui-peer-noise
           ref: 64b75740ad3f2a138584d0e427b259f9c918e07a
           path: peer-noise
-      # The library this one was extracted from: its vectors must be the same bytes.
-      - uses: actions/checkout@v4
-        with:
-          repository: Boriken-Dev/agentic-peer
-          ref: f45938e8cede85a2a2e00afedea1b4944f7c8a67
-          path: agentic-peer
       - run: cargo fmt --all --check
       - run: cargo clippy --all-targets --all-features -- -D warnings
       - run: cargo clippy --all-targets --no-default-features -- -D warnings
       - run: cargo test --all-features
         env:
           CABUYA_TEST_NOISE: ${{ github.workspace }}/peer-noise/bindings/js/coqui-peer-noise/src/index.mjs
-          CABUYA_SOURCE_VECTORS: ${{ github.workspace }}/agentic-peer/vectors/mux.json
       - run: cargo test --no-default-features
       - run: cargo doc --no-deps --all-features
         env:

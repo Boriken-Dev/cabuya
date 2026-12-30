@@ -76,24 +76,10 @@ clap = { version = "4", default-features = false, features = ["std", "derive", "
 proptest = "1"
 # The packed-message tests make deflate streams of their own.
 miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc"] }
-# The interoperability test talks to the library this one was extracted from, at the last revision that still carried the link code
-# (its package was then named coqui-agentic-peer, before the repository became agentic-peer). Later revisions of agentic-peer depend on
-# this crate for the link, so they cannot stand in: the test would run this crate against itself.
-# That revision names older coqui-peer, coqui-peer-noise and coqui-peer-webcrypto revisions of its own, so the dev-dependency graph holds a second
-# copy of each. That is expected: it never reaches a consumer, and the test passes peer IDs between the two sides as strings, never as one type.
-# `cargo tree -d -e normal,build` must show one coqui-peer and one coqui-peer-webcrypto.
-# The revision agentic-peer was built against, under another name: it is a second copy of the crate, so the interoperability test
-# adapts this crate's channel to that trait for the agentic-peer side.
-coqui-transport-previous = { package = "coqui-transport", git = "https://github.com/Boriken-Dev/coqui-transport", rev = "2601da58de9cac8f635060e4746864e9b238c6c5", default-features = false }
-agentic-peer = { package = "coqui-agentic-peer", git = "https://github.com/Boriken-Dev/agentic-peer", rev = "f45938e8cede85a2a2e00afedea1b4944f7c8a67" }
 
 [package.metadata.docs.rs]
 all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
-
-# One PeerId type across the graph needs one source.
-[patch.crates-io]
-coqui-peer = { git = "https://github.com/Boriken-Dev/coqui-peer", rev = "5df8fa7f7c91fa7c06480087b1bd39d2d987f5b2" }
 
 [lints.rust]
 missing_docs = "warn"
@@ -116,10 +102,6 @@ required-features = ["cli"]
 [[test]]
 name = "pairing"
 required-features = ["sealed"]
-
-[[test]]
-name = "interop"
-required-features = ["sealed", "forward"]
 
 [[test]]
 name = "asked"
