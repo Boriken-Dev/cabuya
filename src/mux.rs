@@ -3158,7 +3158,7 @@ mod tests {
             ..Limits::default()
         };
         // The larger side holds credit until half its own window is read, which is more than the smaller side ever had. (The other
-        // way round, a sender with more credit than its receiver's window breaks the stream, as it always has.)
+        // way round, a sender with more credit than its receiver's window breaks the stream.)
         one_way_each(small, large, [300, 0], 512);
         one_way_each(large, small, [0, 300], 512);
     }
@@ -3212,9 +3212,9 @@ mod tests {
         );
     }
 
-    /// The peer of a mux as it was built with credit given back for each message read: it reads at once, gives back what it read,
-    /// and sends only while its credit is above zero, as every earlier build does.
-    fn today(theirs: &Wire, window: u32, sends: &[usize], reads: usize) {
+    /// A peer that gives credit back for each message it reads, as the Dart and JavaScript muxes do: it reads at once, gives
+    /// back what it read, and sends only while its credit is above zero.
+    fn per_message_peer(theirs: &Wire, window: u32, sends: &[usize], reads: usize) {
         let mut credit = i64::from(window);
         let mut held = 0_usize;
         let mut partial = 0_usize;
@@ -3283,7 +3283,7 @@ mod tests {
     }
 
     #[test]
-    fn a_peer_built_before_gets_and_gives_credit_as_it_did_both_ways_round() {
+    fn a_peer_that_gives_credit_for_each_message_read_works_both_ways_round() {
         let limits = Limits {
             window: 1024,
             max_frame: 256,
@@ -3292,9 +3292,9 @@ mod tests {
         let sizes: Vec<usize> = (0..300).map(|at| [1, 300, 1024, 3000][at % 4]).collect();
         let (ours, theirs) = wires();
         thread::scope(|scope| {
-            scope.spawn(|| today(&theirs, limits.window, &sizes, sizes.len()));
+            scope.spawn(|| per_message_peer(&theirs, limits.window, &sizes, sizes.len()));
             Mux::run(&ours, Side::Dialed, limits, None, |mux| {
-                let stream = mux.open("today").unwrap();
+                let stream = mux.open("each").unwrap();
                 thread::scope(|inner| {
                     inner.spawn(|| {
                         for (at, &size) in sizes.iter().enumerate() {

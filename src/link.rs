@@ -400,11 +400,11 @@ pub struct Capabilities {
     pub instance: String,
     /// What this peer may open there.
     pub offers: Vec<String>,
-    /// The credit that side assumes at a stream's start (its `Limits::window`), when it said. Both sides must start from the
-    /// same value: a difference is for the host to report. Absent from an older peer.
-    pub window: Option<u32>,
-    /// The largest part of a message that side puts in one frame (its `Limits::max_frame`), when it said.
-    pub max_frame: Option<usize>,
+    /// The credit that side assumes at a stream's start (its `Limits::window`). Both sides must start from the same value:
+    /// a difference is for the host to report.
+    pub window: u32,
+    /// The largest part of a message that side puts in one frame (its `Limits::max_frame`).
+    pub max_frame: usize,
 }
 
 /// Asks the other side what this side may open.
@@ -415,10 +415,14 @@ pub struct Capabilities {
 pub fn capabilities<C: Channel>(mux: &Mux<'_, C>, wait: Duration) -> Result<Capabilities, Failure> {
     let stream = mux.open(LINK_PROTOCOL)?;
     let message = stream.receive(Some(wait))?.ok_or(Failure::Protocol)?;
+    read_document(&message)
+}
+
+fn read_document(message: &[u8]) -> Result<Capabilities, Failure> {
     if message.len() > MAX_DOCUMENT {
         return Err(Failure::Protocol);
     }
-    let value: Value = serde_json::from_slice(&message).map_err(|_| Failure::Protocol)?;
+    let value: Value = serde_json::from_slice(message).map_err(|_| Failure::Protocol)?;
     let instance = value
         .get("instance")
         .and_then(Value::as_str)
@@ -434,11 +438,13 @@ pub fn capabilities<C: Channel>(mux: &Mux<'_, C>, wait: Duration) -> Result<Capa
     let window = value
         .get("window")
         .and_then(Value::as_u64)
-        .and_then(|window| u32::try_from(window).ok());
+        .and_then(|window| u32::try_from(window).ok())
+        .ok_or(Failure::Protocol)?;
     let max_frame = value
         .get("max_frame")
         .and_then(Value::as_u64)
-        .and_then(|frame| usize::try_from(frame).ok());
+        .and_then(|frame| usize::try_from(frame).ok())
+        .ok_or(Failure::Protocol)?;
     Ok(Capabilities {
         instance,
         offers,
@@ -633,6 +639,34 @@ mod tests {
     }
 
     #[test]
+    fn a_document_lacking_a_field_or_with_one_that_is_no_such_number_is_refused() {
+        let whole = json!({
+            "instance": "i",
+            "offers": [],
+            "window": 1,
+            "max_frame": 2,
+        });
+        let read = |document: &Value| read_document(document.to_string().as_bytes());
+        let told = read(&whole).unwrap();
+        assert_eq!((told.window, told.max_frame), (1, 2));
+        for field in ["instance", "offers", "window", "max_frame"] {
+            let mut document = whole.clone();
+            document.as_object_mut().unwrap().remove(field);
+            assert_eq!(read(&document), Err(Failure::Protocol), "no {field}");
+        }
+        for field in ["window", "max_frame"] {
+            for value in [json!(null), json!("1"), json!(-1), json!(1.5)] {
+                let mut document = whole.clone();
+                document[field] = value;
+                assert_eq!(read(&document), Err(Failure::Protocol), "{document}");
+            }
+        }
+        let mut document = whole.clone();
+        document["window"] = json!(u64::from(u32::MAX) + 1);
+        assert_eq!(read(&document), Err(Failure::Protocol), "{document}");
+    }
+
+    #[test]
     fn one_entry_two_capabilities_and_claims_reach_the_service() {
         let _deadline = crate::deadline::within(60);
         let store = MemoryPeers::default();
@@ -648,8 +682,8 @@ mod tests {
             let told = capabilities(mux, TICK).unwrap();
             assert_eq!(told.offers, ["acp/1", "mcp"]);
             assert_eq!(told.instance, instance());
-            assert_eq!(told.window, Some(Limits::default().window));
-            assert_eq!(told.max_frame, Some(Limits::default().max_frame));
+            assert_eq!(told.window, Limits::default().window);
+            assert_eq!(told.max_frame, Limits::default().max_frame);
             let acp = mux.open("acp/1").unwrap();
             let mcp = mux.open("mcp").unwrap();
             acp.send(b":acp").unwrap();

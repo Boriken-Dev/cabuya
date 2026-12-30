@@ -36,7 +36,7 @@ A proof admits a peer and grants nothing: a paired peer opens only what the gran
 
 What proves who is there is the key the pairing kept, whatever carries the link. A `webtransport` listener makes its own certificate and prints `certificate sha256:…`: give that to the joiner as `--certificate`, or the system's roots decide. It makes another at each start and at half its life, so such a host is paired again, or its line in `hosts.json` changed.
 
-Both ends have to be of the same build for now: the length before each message changed its byte order with the addresses.
+Over TCP, a named pipe or a socket, and `stdio`, each message follows its length, a `u32` big-endian.
 
 ## Pairing and serving
 

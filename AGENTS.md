@@ -184,7 +184,7 @@ pub fn serve_with<'c, C: Channel>(channel: &'c C, side: Side, options: Options, 
 pub fn serve_with_terminal<'c, C: Channel>(channel: &'c C, side: Side, options: Options, first: Option<Vec<u8>>, peer: &str, host: &Host<'_>, opener: impl FnOnce(&Mux<'c, C>) + Send, terminal: impl FnOnce())   // serve_with, and terminal() once when the mux is terminal, before the wait for running handlers
 pub struct Host<'a> { pub store: &'a dyn PeerStore, pub services: &'a Services, pub events: &'a dyn Events }
 pub fn serve<C: Channel>(channel: &C, side: Side, options: Options, first: Option<Vec<u8>>, peer: &str, host: &Host<'_>)   // serve, serve_with: `channel` takes options.limits.largest_frame() bytes
-pub struct Capabilities { pub instance: String, pub offers: Vec<String>, pub window: Option<u32>, pub max_frame: Option<usize> }  // non_exhaustive; window and max_frame are the other side's `Limits`, None from an older peer: a host reports a difference in `window`
+pub struct Capabilities { pub instance: String, pub offers: Vec<String>, pub window: u32, pub max_frame: usize }  // non_exhaustive; window and max_frame are the other side's `Limits`: a host reports a difference in `window`
 pub fn capabilities<C: Channel>(mux: &Mux<'_, C>, wait: Duration) -> Result<Capabilities, Failure>
 pub struct Prefilled<'a, C>;  // impl Channel; Prefilled::new(channel, first); wake, unwake and can_wake are the channel's
 pub struct JoinOptions { pub poll: Duration, pub counts: Option<Arc<JoinCounts>>, pub idle: Option<Duration>, pub lasts: Option<Duration> }  // non_exhaustive, Default: poll 50 ms, the rest off
