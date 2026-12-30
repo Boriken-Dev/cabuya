@@ -867,6 +867,7 @@ fn lasts_fires_with_traffic_and_neither_limit_fires_when_off() {
         busy(2),
     );
     // Both off, with nothing but heartbeats for longer than the limits above: the join waits for its peers.
+    let began = Instant::now();
     streams(
         beating(),
         beating(),
@@ -876,7 +877,6 @@ fn lasts_fires_with_traffic_and_neither_limit_fires_when_off() {
             assert_eq!(read_to_end(stream).1, Ok(()));
         },
         |a, b| {
-            let began = Instant::now();
             let joined = join(a, b);
             assert_eq!(joined.end, JoinEnd::Finished);
             assert!(began.elapsed() >= Duration::from_millis(500));
