@@ -184,7 +184,7 @@ fn who_may_come_to_a_pipe_is_said_in_the_system_s_own_way() {
     {
         use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
         std::fs::create_dir(&folder).unwrap();
-        std::fs::set_permissions(&folder, PermissionsExt::from_mode(0o777)).unwrap();
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o777)).unwrap();
         let group = folder.metadata().unwrap().gid();
         listening.sockets = Some(folder.clone());
         listening.socket_mode = Some(0o660);
