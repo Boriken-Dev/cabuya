@@ -17,7 +17,7 @@ pub(super) struct Line {
     open: Box<Opens>,
     /// Between two looks at whether the last channel is dropped.
     poll: Duration,
-    /// From one opening to the next, so that a line that does not open, or ends at once, is not tried without a pause.
+    /// From the end of one use to the next opening, which discards what the last peer still sent, and from one try to the next.
     again: Duration,
     state: Mutex<State>,
 }
@@ -25,10 +25,10 @@ pub(super) struct Line {
 struct State {
     /// Opened and not handed over yet.
     ready: Option<Box<dyn Channel>>,
-    /// The one handed over last, while somebody holds it.
-    used: Weak<Box<dyn Channel>>,
-    /// When it was last tried.
-    tried: Instant,
+    /// The one handed over last, until it is seen that nobody holds it.
+    used: Option<Weak<Box<dyn Channel>>>,
+    /// When it was last tried, or was seen to be free.
+    rested: Instant,
     /// Since when it does not open.
     failing: Option<Instant>,
     /// Whether that was told.
@@ -50,8 +50,8 @@ impl Line {
         let state = State {
             failing: ready.is_none().then(Instant::now),
             ready,
-            used: Weak::new(),
-            tried: Instant::now(),
+            used: None,
+            rested: Instant::now(),
             told: false,
         };
         Ok(Self {
@@ -62,7 +62,7 @@ impl Line {
         })
     }
 
-    /// The line's channel, once nobody holds the last one, or `None` when that took longer than `wait`.
+    /// The line's channel, once nobody has held the last one for the time between two openings, or `None` when that took longer than `wait`.
     ///
     /// # Errors
     ///
@@ -72,14 +72,21 @@ impl Line {
         loop {
             let pause = {
                 let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-                if state.used.strong_count() > 0 {
+                if state
+                    .used
+                    .as_ref()
+                    .is_some_and(|used| used.strong_count() > 0)
+                {
                     self.poll
                 } else if let Some(channel) = state.ready.take() {
                     return Ok(Some(state.hand_over(channel)));
                 } else {
-                    let rest = self.again.saturating_sub(state.tried.elapsed());
+                    if state.used.take().is_some() {
+                        state.rested = Instant::now();
+                    }
+                    let rest = self.again.saturating_sub(state.rested.elapsed());
                     if rest.is_zero() {
-                        state.tried = Instant::now();
+                        state.rested = Instant::now();
                         match (self.open)() {
                             Ok(channel) => return Ok(Some(state.hand_over(channel))),
                             Err(error) => state.failed(error)?,
@@ -102,7 +109,7 @@ impl Line {
 impl State {
     fn hand_over(&mut self, channel: Box<dyn Channel>) -> Arc<Box<dyn Channel>> {
         let channel = Arc::new(channel);
-        self.used = Arc::downgrade(&channel);
+        self.used = Some(Arc::downgrade(&channel));
         self.failing = None;
         self.told = false;
         channel

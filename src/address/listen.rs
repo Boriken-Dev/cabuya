@@ -50,10 +50,10 @@ pub struct Listening {
     /// serial line's last channel. It is what a caller may wait, and how often an idle listener wakes. Default 20 milliseconds; zero
     /// is refused.
     pub poll: Duration,
-    /// The least time from one opening of a serial line to the next: it is opened again at once after a long link, and later after one
-    /// that ended right away, or when it does not open. What a peer sends while it is closed is lost. Default 250 milliseconds; never
-    /// less than `poll`. A line is told as lost at the first try a second or more after it began to fail, so a longer time tells it
-    /// later.
+    /// How long a serial line rests before it is opened again: from the look that finds its last channel dropped, and between two tries
+    /// when it does not open. Opening discards what is in the line, so what the last peer still sent within this time is not read as the
+    /// start of the next link, and what the next one sends within it is lost. Default 250 milliseconds; never less than `poll`.
+    /// A line is told as lost at the first try a second or more after it began to fail, so a longer time tells it later.
     #[cfg(feature = "serial")]
     pub reopen: Duration,
     /// Whether a serial line that does not open yet is listened on all the same, and handed over once it does, as when its adapter is
@@ -976,6 +976,19 @@ mod line_tests {
                 .is_none()
         );
         assert!(told.try_recv().is_err(), "it is told once");
+    }
+
+    #[test]
+    fn a_line_rests_after_its_last_user_however_long_that_had_it() {
+        let (listener, plugged, _told) = line(REOPEN, false, |_| true);
+        let first = listener.accept(SOON).unwrap().expect("the line");
+        std::thread::sleep(REOPEN * 2);
+        drop(first);
+        let free = std::time::Instant::now();
+        assert!(listener.accept(SOON).unwrap().is_none());
+        assert_eq!(plugged.lock().unwrap().len(), 1, "not opened at once");
+        assert!(listener.accept(LONG).unwrap().is_some());
+        assert!(free.elapsed() >= REOPEN);
     }
 
     #[test]

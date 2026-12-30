@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- A serial line is opened again `Listening::reopen` after its last channel was dropped. The time ran from one opening to the next, so after a longer link the line was opened at once, and what the last peer was still sending was read as the start of the next link.
 - A message over a `Sealed` channel's limit no longer ends the link. It was sealed and then refused by the channel beneath, which left a gap the peer ended the link on at the next message. `Sealed::send` now refuses it with `Failure::Protocol` before sealing, when its `Method::record_length` is over the limit the channel beneath reports: under Noise that is the longest the record can become, so a limit set between a message's record and that longest one, which worked until a change of keys, refuses the message now.
 - The `cabuya` program limited a proved channel to 64 KiB, under the record of a full mux frame, so a peer's longer message ended the link. The limit is now the record of `Limits::largest_frame()`.
 - The Dart mux no longer takes a send credit below zero for zero when compiled to JavaScript, which let a stream send past its window after a message longer than the window.
