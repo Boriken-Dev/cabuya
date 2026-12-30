@@ -48,18 +48,18 @@ coqui-transport = { git = "https://github.com/Boriken-Dev/coqui-transport", rev 
 serde_json = "1"
 # Packs a message and unpacks it up to a limit; neither its `std` nor its `simd` is needed.
 miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc"], optional = true }
-coqui-peer = { git = "https://github.com/Boriken-Dev/coqui-peer", rev = "9e9f20669ce15b90265617901d583bc831ad446d", optional = true }
+coqui-peer = { git = "https://github.com/Boriken-Dev/coqui-peer", rev = "5df8fa7f7c91fa7c06480087b1bd39d2d987f5b2", optional = true }
 coqui-builder = { git = "https://github.com/Boriken-Dev/coqui-builder", rev = "c51fa9448ba0ea33826528b3fdd27d0a22512c63", optional = true }
-coqui-peer-webcrypto = { git = "https://github.com/Boriken-Dev/coqui-peer-webcrypto", rev = "05d8fc85622c8e69ccc190cc4115dbee971482d8", features = ["pin"], optional = true }
+coqui-peer-webcrypto = { git = "https://github.com/Boriken-Dev/coqui-peer-webcrypto", rev = "e96bb073884deedf5fb5d23642c6a806d818b50c", features = ["pin"], optional = true }
 # The Noise method, with `pin` for PIN pairing inside its session.
-coqui-peer-noise = { git = "https://github.com/Boriken-Dev/coqui-peer-noise", rev = "3e05ae31f862927c4ac00e2814f3496565c42dee", features = ["pin"], optional = true }
+coqui-peer-noise = { git = "https://github.com/Boriken-Dev/coqui-peer-noise", rev = "64b75740ad3f2a138584d0e427b259f9c918e07a", features = ["pin"], optional = true }
 # Reads an address and says which part of it may be a secret.
-guamo = { git = "https://github.com/Boriken-Dev/guamo", rev = "e423ff1dea6eb214ed6719e98c235f6dbc8ac3c0", optional = true }
-coqui-transport-pipe = { git = "https://github.com/Boriken-Dev/coqui-transport-pipe", rev = "5af91468979711d0e850dea9eac8ae710a7e5731", features = ["channel"], optional = true }
+guamo = { git = "https://github.com/Boriken-Dev/guamo", rev = "0bc9afc725172314c0cb9cab02890a4f084b4047", optional = true }
+coqui-transport-pipe = { git = "https://github.com/Boriken-Dev/coqui-transport-pipe", rev = "6828cf7f8ef78bbf00eb308152dc44daa6d9a8b8", features = ["channel"], optional = true }
 coqui-transport-serial = { git = "https://github.com/Boriken-Dev/coqui-transport-serial", rev = "b5e8011628857576e1cc3f602e157c25d874fa30", optional = true }
 coqui-transport-web = { git = "https://github.com/Boriken-Dev/coqui-transport-web", rev = "796ef0bba925861dd892b2920183240efb863c48", optional = true }
 # The TLS of the web carriers: trust by roots or by a certificate's hash.
-coqui-peer-tls = { git = "https://github.com/Boriken-Dev/coqui-peer-tls", rev = "e00885ec1f05eeec7f9b7ddceaefa9070b15f76f", features = ["platform-roots"], optional = true }
+coqui-peer-tls = { git = "https://github.com/Boriken-Dev/coqui-peer-tls", rev = "54284147fd7202742c5091e471a7851e5bf5cb94", features = ["platform-roots"], optional = true }
 rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"], optional = true }
 url = { version = "2.5", optional = true }
 # The type a storage takes and gives a record in, zeroed when dropped.
@@ -93,7 +93,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 
 # One PeerId type across the graph needs one source.
 [patch.crates-io]
-coqui-peer = { git = "https://github.com/Boriken-Dev/coqui-peer", rev = "9e9f20669ce15b90265617901d583bc831ad446d" }
+coqui-peer = { git = "https://github.com/Boriken-Dev/coqui-peer", rev = "5df8fa7f7c91fa7c06480087b1bd39d2d987f5b2" }
 
 [lints.rust]
 missing_docs = "warn"

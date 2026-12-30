@@ -46,7 +46,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: Boriken-Dev/coqui-peer-noise
-          ref: 3e05ae31f862927c4ac00e2814f3496565c42dee
+          ref: 64b75740ad3f2a138584d0e427b259f9c918e07a
           path: peer-noise
       # The library this one was extracted from: its vectors must be the same bytes.
       - uses: actions/checkout@v4
