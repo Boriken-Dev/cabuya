@@ -8,6 +8,13 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::thread;
 
+#[cfg(any(
+    feature = "tcp",
+    feature = "pipe",
+    feature = "websocket",
+    feature = "webtransport"
+))]
+use coqui_transport::ListenFault;
 use coqui_transport::{Capabilities, Channel, Datagrams, Failure};
 
 use super::{Address, Carrier, Carriers, ChannelLimits, Place};
@@ -107,13 +114,12 @@ pub enum Origins {
 
 impl Origins {
     #[cfg(any(feature = "websocket", feature = "webtransport"))]
-    fn list(&self) -> Vec<String> {
+    fn list(&self) -> Option<Vec<String>> {
         match self {
-            // To the carrier an empty list is any origin.
-            Self::Any => Vec::new(),
-            Self::These(listed) if !listed.is_empty() => listed.clone(),
-            // No browser sends this, so no page is let in.
-            Self::None | Self::These(_) => vec!["no origin is allowed".to_owned()],
+            // To the carrier no list is any origin, and an empty one none.
+            Self::Any => None,
+            Self::These(listed) => Some(listed.clone()),
+            Self::None => Some(Vec::new()),
         }
     }
 }
@@ -400,9 +406,9 @@ impl Listener {
     ///
     /// # Errors
     ///
-    /// The listener's own failure, which ends it. One connection that goes wrong, and running out of descriptors, are told and gone
-    /// on from. Over a WebSocket and WebTransport the two cannot be told apart: there a listener that failed never answers an error,
-    /// and [`ListenEvent::NotTaken`] comes again and again.
+    /// The listener's own failure, which ends it. One connection that goes wrong, and running out of descriptors or memory, are
+    /// told and gone on from. A `webtransport` listener ends when its UDP socket fails, and does not tell a lack of descriptors or
+    /// memory.
     pub fn accept(&self, wait: Duration) -> io::Result<Option<Arrival>> {
         match &self.bound {
             #[cfg(feature = "tcp")]
@@ -438,23 +444,27 @@ impl Listener {
                 Err(error) => self.went_wrong(error.into(), wait),
             },
             #[cfg(feature = "websocket")]
-            Bound::WebSocket(listener) => Ok(match listener.next(Some(wait)) {
-                Ok(pending) => Some(Arrival::from_web(
-                    pending.peer_addr(),
-                    pending.canceller(),
-                    Step::WebSocket(Box::new(pending)),
-                )),
-                Err(failure) => self.let_go(failure, wait),
-            }),
+            Bound::WebSocket(listener) => match listener.next(Some(wait)) {
+                Ok(pending) => Ok(pending.map(|pending| {
+                    Arrival::from_web(
+                        pending.peer_addr(),
+                        pending.canceller(),
+                        Step::WebSocket(Box::new(pending)),
+                    )
+                })),
+                Err(error) => self.let_go(error, wait),
+            },
             #[cfg(feature = "webtransport")]
-            Bound::WebTransport(listener, _) => Ok(match listener.next(Some(wait)) {
-                Ok(pending) => Some(Arrival::from_web(
-                    pending.peer_addr(),
-                    pending.canceller(),
-                    Step::WebTransport(Box::new(pending)),
-                )),
-                Err(failure) => self.let_go(failure, wait),
-            }),
+            Bound::WebTransport(listener, _) => match listener.next(Some(wait)) {
+                Ok(pending) => Ok(pending.map(|pending| {
+                    Arrival::from_web(
+                        pending.peer_addr(),
+                        pending.canceller(),
+                        Step::WebTransport(Box::new(pending)),
+                    )
+                })),
+                Err(error) => self.let_go(error, wait),
+            },
             #[cfg(feature = "serial")]
             Bound::Serial(line) => Ok(match line.next(wait) {
                 Ok(channel) => channel.map(|channel| Arrival::opened(channel, None)),
@@ -481,32 +491,46 @@ impl Listener {
         }
     }
 
-    /// A refused source or a broken request is one connection's failure, not the listener's.
+    /// What a web listener gave no connection for: the carrier says whose failure it is.
     #[cfg(any(feature = "websocket", feature = "webtransport"))]
-    fn let_go(&self, failure: Failure, wait: Duration) -> Option<Arrival> {
-        if failure != Failure::Timeout {
-            self.told.tell(&ListenEvent::NotTaken(failure.to_string()));
-            // Should the listener itself be what failed, this is what keeps its host's loop from spinning.
-            thread::sleep(wait.min(Duration::from_millis(20)));
-        }
-        None
+    fn let_go(
+        &self,
+        error: coqui_transport_web::ListenError,
+        wait: Duration,
+    ) -> io::Result<Option<Arrival>> {
+        self.faulted(error.fault, io::Error::other(error), wait)
     }
 
     #[cfg(any(feature = "tcp", feature = "pipe"))]
     fn went_wrong(&self, error: io::Error, wait: Duration) -> io::Result<Option<Arrival>> {
-        match blame(&error) {
-            Blame::Connection => {
+        self.faulted(ListenFault::of(&error), error, wait)
+    }
+
+    #[cfg(any(
+        feature = "tcp",
+        feature = "pipe",
+        feature = "websocket",
+        feature = "webtransport"
+    ))]
+    fn faulted(
+        &self,
+        fault: ListenFault,
+        error: io::Error,
+        wait: Duration,
+    ) -> io::Result<Option<Arrival>> {
+        match fault {
+            ListenFault::Connection => {
                 self.told.tell(&ListenEvent::NotTaken(error.to_string()));
                 Ok(None)
             }
-            Blame::Resources => {
+            ListenFault::Resources => {
                 self.told
                     .tell(&ListenEvent::OutOfResources(error.to_string()));
                 // The connection stays in the queue, so asking again at once would only spin.
                 thread::sleep(wait);
                 Ok(None)
             }
-            Blame::Listener => Err(error),
+            ListenFault::Listener => Err(error),
         }
     }
 }
@@ -826,59 +850,101 @@ pub(super) fn server_config(
         .map_err(|error| error.to_string())
 }
 
-/// Whose failure an error of accepting is.
-#[cfg(any(feature = "tcp", feature = "pipe"))]
-#[derive(Debug, PartialEq, Eq)]
-enum Blame {
-    Connection,
-    Resources,
-    Listener,
-}
-
-#[cfg(any(feature = "tcp", feature = "pipe"))]
-fn blame(error: &io::Error) -> Blame {
-    use io::ErrorKind::{ConnectionAborted, ConnectionReset, Interrupted, OutOfMemory, TimedOut};
-    // The error numbers std has no kind for: EPROTO; and EMFILE, ENFILE, ENOBUFS, or WSAEMFILE and WSAENOBUFS.
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    const NUMBERS: (&[i32], &[i32]) = (&[71], &[24, 23, 105]);
-    #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
-    const NUMBERS: (&[i32], &[i32]) = (&[100], &[24, 23, 55]);
-    #[cfg(not(unix))]
-    const NUMBERS: (&[i32], &[i32]) = (&[], &[10024, 10055]);
-    let is_of = |numbers: &[i32]| {
-        error
-            .raw_os_error()
-            .is_some_and(|number| numbers.contains(&number))
-    };
-    if matches!(
-        error.kind(),
-        ConnectionAborted | ConnectionReset | Interrupted | TimedOut
-    ) || is_of(NUMBERS.0)
-    {
-        Blame::Connection
-    } else if error.kind() == OutOfMemory || is_of(NUMBERS.1) {
-        Blame::Resources
-    } else {
-        Blame::Listener
-    }
-}
-
-#[cfg(all(test, any(feature = "tcp", feature = "pipe")))]
+#[cfg(all(test, any(feature = "tcp", feature = "websocket")))]
 mod tests {
     use super::*;
+    use std::sync::mpsc;
+    use std::time::Instant;
 
+    const SHORT: Duration = Duration::from_millis(50);
+    const LONG: Duration = Duration::from_secs(60);
+
+    /// A listener on `address`, and what it tells.
+    fn listening(address: &str, carrier: Carrier) -> (Listener, mpsc::Receiver<ListenEvent>) {
+        let (tell, told) = mpsc::channel();
+        let listening = Listening {
+            carriers: Carriers::of([carrier]),
+            told: Told::new(move |event| drop(tell.send(event.clone()))),
+            ..Listening::default()
+        };
+        let address = Address::parse(address).unwrap();
+        (Listener::bind(&address, &listening).unwrap(), told)
+    }
+
+    #[cfg(feature = "tcp")]
     #[test]
     fn running_out_of_descriptors_is_waited_out_and_a_bad_listener_is_not() {
+        let (listener, told) = listening("tcp://127.0.0.1:0", Carrier::Tcp);
         let number = if cfg!(windows) { 10024 } else { 24 };
-        assert_eq!(
-            blame(&io::Error::from_raw_os_error(number)),
-            Blame::Resources
-        );
-        assert_eq!(
-            blame(&io::ErrorKind::ConnectionAborted.into()),
-            Blame::Connection
-        );
-        assert_eq!(blame(&io::ErrorKind::InvalidInput.into()), Blame::Listener);
+        let begun = Instant::now();
+        let full = listener.went_wrong(io::Error::from_raw_os_error(number), SHORT);
+        assert!(full.unwrap().is_none());
+        assert!(begun.elapsed() >= SHORT);
+        assert!(matches!(
+            told.try_recv(),
+            Ok(ListenEvent::OutOfResources(_))
+        ));
+
+        let begun = Instant::now();
+        let aborted = listener.went_wrong(io::ErrorKind::ConnectionAborted.into(), LONG);
+        assert!(aborted.unwrap().is_none());
+        assert!(begun.elapsed() < LONG / 2);
+        assert!(matches!(told.try_recv(), Ok(ListenEvent::NotTaken(_))));
+
+        let bad = listener.went_wrong(io::ErrorKind::InvalidInput.into(), LONG);
+        assert_eq!(bad.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        assert!(told.try_recv().is_err());
+    }
+
+    /// What a web listener's `next` answers for `fault`.
+    #[cfg(feature = "websocket")]
+    fn web(fault: ListenFault) -> coqui_transport_web::ListenError {
+        coqui_transport_web::ListenError {
+            fault,
+            failure: Failure::PathLost,
+        }
+    }
+
+    #[cfg(feature = "websocket")]
+    #[test]
+    fn a_web_connection_that_was_not_taken_is_told_and_gone_on_from_at_once() {
+        let (listener, told) = listening("ws://127.0.0.1:0", Carrier::WebSocket);
+        let begun = Instant::now();
+        let gone = listener.let_go(web(ListenFault::Connection), LONG);
+        assert!(gone.unwrap().is_none());
+        assert!(begun.elapsed() < LONG / 2);
+        assert!(matches!(told.try_recv(), Ok(ListenEvent::NotTaken(_))));
+        // Nothing coming is no event.
+        assert!(listener.accept(SHORT).unwrap().is_none());
+        assert!(told.try_recv().is_err());
+    }
+
+    #[cfg(feature = "websocket")]
+    #[test]
+    fn a_web_listener_out_of_descriptors_is_told_and_waited_out() {
+        let (listener, told) = listening("ws://127.0.0.1:0", Carrier::WebSocket);
+        let begun = Instant::now();
+        let full = listener.let_go(web(ListenFault::Resources), SHORT);
+        assert!(full.unwrap().is_none());
+        assert!(begun.elapsed() >= SHORT);
+        assert!(matches!(
+            told.try_recv(),
+            Ok(ListenEvent::OutOfResources(_))
+        ));
+    }
+
+    #[cfg(feature = "websocket")]
+    #[test]
+    fn a_web_listener_that_failed_ends_with_an_error() {
+        let (listener, told) = listening("ws://127.0.0.1:0", Carrier::WebSocket);
+        let ended = listener
+            .let_go(web(ListenFault::Listener), LONG)
+            .unwrap_err();
+        let within = ended
+            .get_ref()
+            .and_then(|error| error.downcast_ref::<coqui_transport_web::ListenError>());
+        assert_eq!(within, Some(&web(ListenFault::Listener)));
+        assert!(told.try_recv().is_err());
     }
 }
 
