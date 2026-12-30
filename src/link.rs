@@ -178,7 +178,6 @@ fn document(store: &dyn PeerStore, peer: &str, services: &Services, limits: &Lim
         _ => Vec::new(),
     };
     json!({
-        "version": 1,
         "instance": instance(),
         "peer": peer,
         "offers": offers,

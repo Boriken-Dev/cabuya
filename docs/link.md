@@ -95,7 +95,7 @@ Optional, off unless set, at link level. A side sends `ping` every interval, and
 Any admitted peer may open `link/1`. The other side answers with one JSON message and finishes:
 
 ```json
-{ "version": 1, "instance": "9f2c…", "peer": "sha256:…", "offers": ["files/1", "rpc/1"], "window": 1048576, "max_frame": 65536 }
+{ "instance": "9f2c…", "peer": "sha256:…", "offers": ["files/1", "rpc/1"], "window": 1048576, "max_frame": 65536 }
 ```
 
 `offers` is what this peer may open there now, which is authoritative where a DNS-SD record's `offers` is only a hint. `instance` is random per process, so a peer seeing a different one after a drop knows the other side restarted and lost what it held, as against a blip. `window` and `max_frame` are that side's initial window and largest frame, so a host can report a difference (see Flow control). A document always carries both, as whole numbers, `window` one that fits 32 bits: one without them, or with a value that is no such number, is refused.
